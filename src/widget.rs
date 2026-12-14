@@ -59,7 +59,7 @@ pub fn render(hwnd: HWND) {
             }
 
             let dc = surface.dc;
-            let prominent = draw::font(y(i32::from(config.text_size) + 2), FW_SEMIBOLD);
+            let prominent = draw::font(y(i32::from(config.text_size) + 2), FW_MEDIUM);
             let quiet = draw::font(y(i32::from(config.text_size).saturating_sub(1)), FW_NORMAL);
             let original = unsafe { SelectObject(dc, prominent) };
             for (i, (enabled, arrow, value)) in [

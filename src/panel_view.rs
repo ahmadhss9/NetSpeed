@@ -95,7 +95,7 @@ impl<'a> View<'a> {
         let scale = |size| area.bottom * size / HEIGHT;
         let regular = draw::font(scale(12), FW_NORMAL);
         let heading = draw::font(scale(16), FW_SEMIBOLD);
-        let figure = draw::font(scale(23), FW_SEMIBOLD);
+        let figure = draw::metric_font(scale(24), FW_MEDIUM);
         let original = unsafe { SelectObject(dc, regular) };
         Self {
             dc,

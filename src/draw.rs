@@ -1,5 +1,5 @@
 use crate::network::{HISTORY_WINDOW, History};
-use std::{ptr::null_mut, slice, time::Duration};
+use std::{ptr::null_mut, slice, sync::OnceLock, time::Duration};
 use windows_sys::{
     Win32::{
         Foundation::{COLORREF, POINT, RECT},
@@ -134,6 +134,45 @@ pub fn fill(dc: HDC, area: RECT, color: COLORREF) {
 }
 
 pub fn font(size: i32, weight: u32) -> HFONT {
+    create_font(size, weight, face(w!("Segoe UI Variable Text"), &BODY_FACE))
+}
+
+pub fn metric_font(size: i32, weight: u32) -> HFONT {
+    create_font(
+        size,
+        weight,
+        face(w!("Segoe UI Variable Display"), &METRIC_FACE),
+    )
+}
+
+static BODY_FACE: OnceLock<bool> = OnceLock::new();
+static METRIC_FACE: OnceLock<bool> = OnceLock::new();
+
+fn face(preferred: *const u16, available: &OnceLock<bool>) -> *const u16 {
+    if *available.get_or_init(|| {
+        let Some(surface) = Surface::new(1, 1) else {
+            return false;
+        };
+        let font = create_font(12, FW_NORMAL, preferred);
+        if font.is_null() {
+            return false;
+        }
+        unsafe {
+            let previous = SelectObject(surface.dc, font);
+            let mut name = [0; LF_FACESIZE as usize];
+            let len = GetTextFaceW(surface.dc, name.len() as i32, name.as_mut_ptr());
+            SelectObject(surface.dc, previous);
+            DeleteObject(font);
+            len > 0 && String::from_utf16_lossy(&name).starts_with("Segoe UI Variable")
+        }
+    }) {
+        preferred
+    } else {
+        w!("Segoe UI")
+    }
+}
+
+fn create_font(size: i32, weight: u32, face: *const u16) -> HFONT {
     unsafe {
         CreateFontW(
             -size.max(1),
@@ -149,7 +188,7 @@ pub fn font(size: i32, weight: u32) -> HFONT {
             CLIP_DEFAULT_PRECIS as u32,
             ANTIALIASED_QUALITY as u32,
             DEFAULT_PITCH as u32,
-            w!("Segoe UI"),
+            face,
         )
     }
 }
