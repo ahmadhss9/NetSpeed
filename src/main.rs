@@ -1,3 +1,8 @@
 #![windows_subsystem = "windows"]
 
-fn main() {}
+mod taskbar;
+mod widget;
+
+fn main() {
+    taskbar::run();
+}
