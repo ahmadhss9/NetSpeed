@@ -107,10 +107,36 @@ impl Monitor {
     }
 
     pub fn sample(&mut self, hwnd: HWND) -> Bytes {
-        self.adapters = adapters();
-        let auto = || {
-            let mut preferred = 0;
+        let interfaces = adapters();
+        let mut preferred = 0;
+        if self.selected.is_none() {
             unsafe { GetBestInterface(u32::from_ne_bytes([1, 1, 1, 1]), &mut preferred) };
+        }
+        let bytes = self.update_interfaces(interfaces, preferred, Instant::now());
+        let now = Instant::now();
+        if self.baseline.is_some() && self.ping_enabled && now >= self.next_ping {
+            let ping = self.ping.get_or_insert_with(|| PingWorker::new(hwnd));
+            if !ping.busy
+                && ping
+                    .send
+                    .send((self.generation, self.ping_host.clone()))
+                    .is_ok()
+            {
+                ping.busy = true;
+                self.next_ping = now + self.ping_interval;
+            }
+        }
+        bytes
+    }
+
+    fn update_interfaces(
+        &mut self,
+        interfaces: Vec<Adapter>,
+        preferred: u32,
+        now: Instant,
+    ) -> Bytes {
+        self.adapters = interfaces;
+        let auto = || {
             self.adapters
                 .iter()
                 .filter(|adapter| adapter.online && adapter.hardware)
@@ -140,7 +166,7 @@ impl Monitor {
             });
         let reading = adapter
             .filter(|adapter| adapter.online && !self.paused)
-            .map(|adapter| (adapter.id.clone(), adapter.bytes, Instant::now()));
+            .map(|adapter| (adapter.id.clone(), adapter.bytes, now));
         if self.baseline.as_ref().map(|row| &row.0) != reading.as_ref().map(|row| &row.0) {
             self.invalidate_ping();
         }
@@ -149,7 +175,6 @@ impl Monitor {
         let old = std::mem::replace(&mut self.baseline, reading);
         let (bytes, rates) = calculate(old.as_ref(), self.baseline.as_ref());
         self.rates = rates;
-        let now = Instant::now();
         if !self.paused {
             while self
                 .history
@@ -161,18 +186,6 @@ impl Monitor {
             self.history.push_back(Sample { at: now, rates });
         }
 
-        if self.baseline.is_some() && self.ping_enabled && now >= self.next_ping {
-            let ping = self.ping.get_or_insert_with(|| PingWorker::new(hwnd));
-            if !ping.busy
-                && ping
-                    .send
-                    .send((self.generation, self.ping_host.clone()))
-                    .is_ok()
-            {
-                ping.busy = true;
-                self.next_ping = now + self.ping_interval;
-            }
-        }
         bytes
     }
 
@@ -410,5 +423,41 @@ mod tests {
         let (bytes, rates) = calculate(Some(&before), Some(&after));
         assert_eq!(bytes, Bytes { down: 0, up: 1000 });
         assert_eq!(rates.up, 2000.0);
+    }
+
+    #[test]
+    fn ethernet_reconnect_and_resume_only_count_since_the_new_baseline() {
+        let mut monitor = Monitor::new();
+        let now = Instant::now();
+        let sample = |monitor: &mut Monitor, second, online, down| {
+            monitor.update_interfaces(
+                vec![Adapter {
+                    id: "wired".into(),
+                    name: "Ethernet".into(),
+                    description: "Test adapter".into(),
+                    kind: "Ethernet",
+                    link_bps: 1_000_000_000,
+                    index: 1,
+                    online,
+                    hardware: true,
+                    bytes: Bytes { down, up: 0 },
+                }],
+                1,
+                now + Duration::from_secs(second),
+            )
+        };
+        assert_eq!(sample(&mut monitor, 0, true, 60_000).down, 0);
+        assert_eq!(sample(&mut monitor, 1, true, 60_200).down, 200);
+        monitor.latency = Some(10);
+        assert_eq!(sample(&mut monitor, 2, false, 60_300).down, 0);
+        assert!(!monitor.connected);
+        assert!(monitor.latency.is_none());
+        assert_eq!(sample(&mut monitor, 3, true, 80_000).down, 0);
+        assert!(monitor.connected);
+        assert_eq!(sample(&mut monitor, 4, true, 80_100).down, 100);
+
+        monitor.reset_baseline();
+        assert_eq!(sample(&mut monitor, 70, true, 90_000).down, 0);
+        assert_eq!(sample(&mut monitor, 71, true, 90_400).down, 400);
     }
 }

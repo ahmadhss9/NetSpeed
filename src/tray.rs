@@ -29,7 +29,7 @@ thread_local! {
     static ICON: Cell<HICON> = const { Cell::new(null_mut()) };
 }
 
-pub fn install(hwnd: HWND) {
+pub fn install(hwnd: HWND) -> bool {
     let icon = ICON.get();
     let icon = if icon.is_null() {
         let mut image = include_bytes!("../assets/netspeed.ico")[22..].to_vec();
@@ -62,10 +62,12 @@ pub fn install(hwnd: HWND) {
         *target = character;
     }
     unsafe {
-        if Shell_NotifyIconW(NIM_ADD, &data) != 0 {
-            data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-            Shell_NotifyIconW(NIM_SETVERSION, &data);
+        if Shell_NotifyIconW(NIM_ADD, &data) == 0 && Shell_NotifyIconW(NIM_MODIFY, &data) == 0 {
+            return false;
         }
+        data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        Shell_NotifyIconW(NIM_SETVERSION, &data);
+        true
     }
 }
 

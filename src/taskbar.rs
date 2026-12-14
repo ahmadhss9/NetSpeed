@@ -53,6 +53,8 @@ thread_local! {
     static CONTROLLER: Cell<HWND> = const { Cell::new(null_mut()) };
     static SHELL_CREATED: Cell<u32> = const { Cell::new(0) };
     static SHELL: Cell<HWND> = const { Cell::new(null_mut()) };
+    static TRAY_READY: Cell<bool> = const { Cell::new(false) };
+    static SUSPENDED: Cell<bool> = const { Cell::new(false) };
     static RECOVERY_BLOCKED: Cell<bool> = const { Cell::new(false) };
     static POSITION: Cell<Option<([u16; 32], u16)>> = const { Cell::new(None) };
     static DRAG: Cell<Option<Drag>> = const { Cell::new(None) };
@@ -156,9 +158,8 @@ unsafe extern "system" fn controller(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_CREATE => {
                 CONTROLLER.set(hwnd);
                 SHELL_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
-                SHELL.set(FindWindowW(w!("Shell_TrayWnd"), null_mut()));
                 POSITION.set(read_position());
-                tray::install(hwnd);
+                sync_shell(hwnd, false);
                 apply_monitor_config(hwnd);
                 sync_widget(None);
                 sample(hwnd);
@@ -168,7 +169,9 @@ unsafe extern "system" fn controller(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 }
             }
             WM_TIMER if wp == SAMPLE => {
-                sample(hwnd);
+                if !SUSPENDED.get() {
+                    sample(hwnd);
+                }
             }
             PING_READY => {
                 if let Some(ping) = MONITOR.with_borrow_mut(|monitor| monitor.receive_ping()) {
@@ -189,23 +192,33 @@ unsafe extern "system" fn controller(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 sample(hwnd);
             }
             m if m != 0 && m == SHELL_CREATED.get() => {
-                tray::install(hwnd);
-                let shell = FindWindowW(w!("Shell_TrayWnd"), null_mut());
-                let old_shell = SHELL.replace(shell);
-                if !old_shell.is_null() && old_shell != shell && !CONFIG.with_borrow(|c| c.recover)
-                {
-                    RECOVERY_BLOCKED.set(true);
-                }
+                sync_shell(hwnd, true);
                 sync_widget(None);
             }
             WM_POWERBROADCAST => {
-                if matches!(wp, 4 | 7 | 18) {
-                    MONITOR.with_borrow_mut(|monitor| monitor.reset_baseline());
+                match wp as u32 {
+                    PBT_APMSUSPEND => {
+                        SUSPENDED.set(true);
+                        MONITOR.with_borrow_mut(|monitor| monitor.reset_baseline());
+                        SESSION.with_borrow_mut(|session| session.save());
+                    }
+                    PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND
+                        if SUSPENDED.replace(false) || wp as u32 == PBT_APMRESUMEAUTOMATIC =>
+                    {
+                        MONITOR.with_borrow_mut(|monitor| monitor.reset_baseline());
+                        sync_shell(hwnd, false);
+                        sync_widget(None);
+                        sample(hwnd);
+                    }
+                    _ => {}
                 }
                 return 1;
             }
             WM_ENDSESSION if wp != 0 => SESSION.with_borrow_mut(|session| session.save()),
-            WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_TIMER => {
+            WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED | WM_TIMER => {
+                if msg == WM_TIMER {
+                    sync_shell(hwnd, false);
+                }
                 if DRAG.get().is_none() {
                     sync_widget(None);
                 }
@@ -219,6 +232,24 @@ unsafe extern "system" fn controller(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }
         0
+    }
+}
+
+fn sync_shell(hwnd: HWND, announced: bool) {
+    let shell = unsafe { FindWindowW(w!("Shell_TrayWnd"), null_mut()) };
+    if shell.is_null() {
+        TRAY_READY.set(false);
+        return;
+    }
+    let previous = SHELL.replace(shell);
+    if previous != shell {
+        TRAY_READY.set(false);
+        if !previous.is_null() && !CONFIG.with_borrow(|config| config.recover) {
+            RECOVERY_BLOCKED.set(true);
+        }
+    }
+    if announced || !TRAY_READY.get() {
+        TRAY_READY.set(tray::install(hwnd));
     }
 }
 
@@ -284,6 +315,9 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     unsafe {
         match msg {
             WM_PAINT => crate::widget::validate(hwnd),
+            WM_DPICHANGED => {
+                PostMessageW(CONTROLLER.get(), WM_DISPLAYCHANGE, 0, 0);
+            }
             WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
             WM_LBUTTONDOWN => {
                 if let (Some(cursor), Some(bounds)) = (cursor(), rect(hwnd)) {
@@ -361,13 +395,8 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 }
 
 fn sync_widget(preferred: Option<Area>) {
-    let area = preferred.or_else(|| {
-        let available = areas();
-        POSITION
-            .get()
-            .and_then(|(device, _)| available.iter().find(|area| area.device == device).copied())
-            .or_else(|| available.first().copied())
-    });
+    let saved = POSITION.get();
+    let area = preferred.or_else(|| choose_area(&areas(), saved));
 
     unsafe {
         let mut hwnd = WIDGET.get();
@@ -403,15 +432,23 @@ fn sync_widget(preferred: Option<Area>) {
             }
             WIDGET.set(hwnd);
         }
-        let fraction = POSITION
-            .get()
-            .filter(|(device, _)| *device == area.device)
-            .map_or(u16::MAX, |(_, fraction)| fraction);
-        let x = area.first
-            + (i64::from(area.last - area.first) * i64::from(fraction) / i64::from(u16::MAX))
-                as i32;
-        place(hwnd, area, x);
+        place(hwnd, area, position_in(area, saved));
     }
+}
+
+fn choose_area(available: &[Area], saved: Option<([u16; 32], u16)>) -> Option<Area> {
+    saved
+        .and_then(|(device, _)| available.iter().find(|area| area.device == device))
+        .or_else(|| available.first())
+        .copied()
+}
+
+fn position_in(area: Area, saved: Option<([u16; 32], u16)>) -> i32 {
+    let fraction = saved
+        .filter(|(device, _)| *device == area.device)
+        .map_or(u16::MAX, |(_, fraction)| fraction);
+    area.first
+        + (i64::from(area.last - area.first) * i64::from(fraction) / i64::from(u16::MAX)) as i32
 }
 
 fn place(hwnd: HWND, area: Area, x: i32) {
@@ -544,4 +581,45 @@ fn read_position() -> Option<([u16; 32], u16)> {
 fn save_position((device, fraction): ([u16; 32], u16)) {
     let name = String::from_utf16_lossy(&device);
     let _ = storage::write("position.json", &(name.trim_end_matches('\0'), fraction));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_returning_secondary_display_recovers_its_relative_position() {
+        let primary = Area {
+            bar: null_mut(),
+            screen: RECT::default(),
+            first: 6,
+            last: 1200,
+            top: 1040,
+            width: 150,
+            height: 40,
+            device: [1; 32],
+        };
+        let secondary = Area {
+            first: -1914,
+            last: -360,
+            device: [2; 32],
+            ..primary
+        };
+        let saved = Some((secondary.device, u16::MAX / 2));
+        assert_eq!(
+            choose_area(&[primary], saved).unwrap().device,
+            primary.device
+        );
+        assert_eq!(position_in(primary, saved), primary.last);
+        let restored = choose_area(&[primary, secondary], saved).unwrap();
+        assert_eq!(restored.device, secondary.device);
+        assert_eq!(position_in(restored, saved), -1138);
+
+        let resized = Area {
+            first: -1594,
+            last: -250,
+            ..secondary
+        };
+        assert_eq!(position_in(resized, saved), -923);
+    }
 }
