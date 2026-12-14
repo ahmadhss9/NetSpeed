@@ -4,7 +4,7 @@ NetSpeed is a native Windows taskbar network monitor. Its taskbar widget display
 
 ## Install
 
-Run `dist/NetSpeed-Setup-0.1.1-x64.exe` on 64-bit Windows 11 or Windows 10. Setup installs for the current user and enables sign-in startup by default. The app starts quietly and does not need a separately installed Rust or Visual C++ runtime. `dist/NetSpeed.exe` is the standalone build.
+Download the installer or standalone executable from [GitHub Releases](https://github.com/ahmadhss9/NetSpeed/releases/latest). The installer supports 64-bit Windows 11 and Windows 10, installs for the current user, and enables sign-in startup by default. The app runs quietly and does not need a separately installed Rust or Visual C++ runtime.
 
 Windows Settings → Apps can remove NetSpeed, its startup registration, and its saved configuration and statistics. Close NetSpeed from the notification-area menu before uninstalling.
 
