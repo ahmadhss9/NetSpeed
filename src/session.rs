@@ -141,15 +141,21 @@ impl Session {
         self.last_write = Instant::now();
     }
 
-    pub fn reset(&mut self) {
+    pub fn reset(&mut self) -> bool {
         self.record.duration = self.began.elapsed().as_secs();
-        if storage::write("previous-session.json", &self.record).is_err() {
+        let new_record = Record::new();
+        if storage::write("previous-session.json", &self.record)
+            .and_then(|()| storage::write("session.json", &new_record))
+            .is_err()
+        {
             self.storage_error = true;
-            return;
+            return false;
         }
-        self.previous = Some(std::mem::replace(&mut self.record, Record::new()));
+        self.previous = Some(std::mem::replace(&mut self.record, new_record));
         self.began = Instant::now();
-        self.save();
+        self.last_write = self.began;
+        self.storage_error = false;
+        true
     }
 }
 
