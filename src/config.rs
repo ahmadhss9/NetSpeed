@@ -59,12 +59,12 @@ impl Default for Config {
             ping: true,
             host: "1.1.1.1".into(),
             theme: Theme::Dark,
-            opacity: 93,
+            opacity: 90,
             graph: true,
             down_color: 0x49e390,
             up_color: 0x58a9ff,
             text_size: 11,
-            width: 216,
+            width: 150,
             sample_ms: 1000,
             unit: Unit::Auto,
             ping_seconds: 5,
@@ -82,7 +82,7 @@ impl Config {
         let mut config: Self = storage::read("settings.json").unwrap_or_default();
         config.opacity = config.opacity.clamp(30, 100);
         config.text_size = config.text_size.clamp(9, 13);
-        config.width = config.width.clamp(200, 360);
+        config.width = config.width.clamp(140, 360);
         config.ping_seconds = config.ping_seconds.clamp(2, 120);
         if ![500, 1000, 2000, 5000].contains(&config.sample_ms) {
             config.sample_ms = 1000;

@@ -25,7 +25,7 @@ use windows_sys::{
 
 const REFRESH: usize = 1;
 const SAMPLE: usize = 2;
-const WIDGET_HEIGHT: i32 = 32;
+const WIDGET_HEIGHT: i32 = 40;
 const OPEN: u32 = WM_APP + 2;
 const OPEN_SETTINGS: u32 = WM_APP + 5;
 
@@ -142,7 +142,7 @@ fn run_windows(open_settings: bool) {
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
-            if !settings::handle_keys(&message) {
+            if !settings::handle_keys(&message) && !panel::handle_keys(&message) {
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
@@ -186,10 +186,6 @@ unsafe extern "system" fn controller(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 }
                 apply_monitor_config(hwnd);
                 sync_widget(None);
-                let widget = WIDGET.get();
-                if !widget.is_null() {
-                    apply_opacity(widget);
-                }
                 sample(hwnd);
             }
             m if m != 0 && m == SHELL_CREATED.get() => {
@@ -280,14 +276,14 @@ fn sample(hwnd: HWND) {
 fn repaint_widget() {
     let widget = WIDGET.get();
     if !widget.is_null() && unsafe { IsWindowVisible(widget) } != 0 {
-        unsafe { windows_sys::Win32::Graphics::Gdi::InvalidateRect(widget, null_mut(), 0) };
+        crate::widget::render(widget);
     }
 }
 
 unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
-            WM_PAINT => crate::widget::paint(hwnd),
+            WM_PAINT => crate::widget::validate(hwnd),
             WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
             WM_LBUTTONDOWN => {
                 if let (Some(cursor), Some(bounds)) = (cursor(), rect(hwnd)) {
@@ -406,10 +402,6 @@ fn sync_widget(preferred: Option<Area>) {
                 return;
             }
             WIDGET.set(hwnd);
-            if !apply_opacity(hwnd) {
-                DestroyWindow(hwnd);
-                return;
-            }
         }
         let fraction = POSITION
             .get()
@@ -422,27 +414,17 @@ fn sync_widget(preferred: Option<Area>) {
     }
 }
 
-fn apply_opacity(hwnd: HWND) -> bool {
-    let alpha = CONFIG.with_borrow(|c| (u16::from(c.opacity) * 255 / 100) as u8);
-    unsafe {
-        SetLayeredWindowAttributes(hwnd, crate::widget::KEY, alpha, LWA_COLORKEY | LWA_ALPHA) != 0
-    }
-}
-
 fn place(hwnd: HWND, area: Area, x: i32) {
     let at = POINT {
         x: x.clamp(area.first, area.last),
         y: area.top,
     };
     unsafe {
-        if IsWindowVisible(hwnd) != 0
-            && rect(hwnd).is_some_and(|r| {
-                r.left == at.x
-                    && r.top == at.y
-                    && r.right - r.left == area.width
-                    && r.bottom - r.top == area.height
-            })
-        {
+        let shown = IsWindowVisible(hwnd) != 0;
+        let existing = rect(hwnd);
+        let same_size = existing
+            .is_some_and(|r| r.right - r.left == area.width && r.bottom - r.top == area.height);
+        if shown && same_size && existing.is_some_and(|r| r.left == at.x && r.top == at.y) {
             return;
         }
         SetWindowPos(
@@ -454,6 +436,9 @@ fn place(hwnd: HWND, area: Area, x: i32) {
             area.height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
+        if !shown || !same_size {
+            crate::widget::render(hwnd);
+        }
         panel::follow(hwnd);
     }
 }

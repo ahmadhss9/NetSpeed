@@ -353,7 +353,7 @@ fn create_controls(hwnd: HWND) {
         );
         form.field(
             WIDTH,
-            "Width (200–360 px)",
+            "Width (140–360 px)",
             right,
             220,
             &c.width.to_string(),
@@ -463,7 +463,7 @@ fn save_controls(hwnd: HWND) -> Result<(), String> {
         down_color: color(DOWN_COLOR, "download color")?,
         up_color: color(UP_COLOR, "upload color")?,
         text_size: number(TEXT_SIZE, 9, 13, "Text size")? as u16,
-        width: number(WIDTH, 200, 360, "Widget width")? as u16,
+        width: number(WIDTH, 140, 360, "Widget width")? as u16,
         sample_ms: [500, 1000, 2000, 5000]
             .get(index(SAMPLE))
             .copied()

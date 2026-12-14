@@ -1,16 +1,23 @@
 use crate::{
-    network::{MONITOR, speed},
-    session::{self, Peak, SESSION},
+    network::MONITOR,
+    panel_view::{self, HEIGHT, WIDTH},
+    session::SESSION,
     taskbar,
 };
 use std::{cell::Cell, ptr::null_mut};
 use windows_sys::{
     Win32::{
-        Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM},
-        Graphics::Gdi::*,
+        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Graphics::{
+            Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute},
+            Gdi::*,
+        },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::EnableWindow, WindowsAndMessaging::*,
+            Controls::DRAWITEMSTRUCT,
+            HiDpi::GetDpiForWindow,
+            Input::KeyboardAndMouse::{EnableWindow, SetFocus},
+            WindowsAndMessaging::*,
         },
     },
     w,
@@ -18,19 +25,13 @@ use windows_sys::{
 
 const RESET: usize = 100;
 const PREVIOUS: usize = 101;
-const WIDTH: i32 = 340;
-const HEIGHT: i32 = 452;
-const COLOR_BG: COLORREF = 0x001f1916;
-const COLOR_TEXT: COLORREF = 0x00f7f2ee;
-const COLOR_MUTED: COLORREF = 0x00bfb2a7;
-const COLOR_GREEN: COLORREF = 0x0090e349;
-const COLOR_BLUE: COLORREF = 0x00ffa958;
 
 thread_local! {
     static PANEL: Cell<HWND> = const { Cell::new(null_mut()) };
     static HISTORY: Cell<bool> = const { Cell::new(false) };
     static CONFIRMING: Cell<bool> = const { Cell::new(false) };
     static FOLLOW_WIDGET: Cell<bool> = const { Cell::new(false) };
+    static NATIVE_CORNERS: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn register() -> bool {
@@ -47,7 +48,7 @@ pub fn register() -> bool {
 
 pub fn toggle(owner: HWND, anchor: HWND) {
     if visible() {
-        unsafe { ShowWindow(PANEL.get(), SW_HIDE) };
+        hide();
         return;
     }
     open(owner, anchor);
@@ -74,8 +75,17 @@ pub fn open(owner: HWND, anchor: HWND) {
             if panel.is_null() {
                 return;
             }
+            NATIVE_CORNERS.set(
+                DwmSetWindowAttribute(
+                    panel,
+                    DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                    (&DWMWCP_ROUND as *const i32).cast(),
+                    size_of::<i32>() as u32,
+                ) >= 0,
+            );
             PANEL.set(panel);
         }
+        CONFIRMING.set(false);
         show_history(false);
         FOLLOW_WIDGET.set(!anchor.is_null());
         layout(panel, anchor, true);
@@ -89,7 +99,7 @@ pub fn follow(anchor: HWND) {
         unsafe {
             let panel = PANEL.get();
             if anchor.is_null() {
-                ShowWindow(panel, SW_HIDE);
+                hide();
             } else {
                 layout(panel, anchor, false);
             }
@@ -102,7 +112,7 @@ pub fn refresh() {
         unsafe {
             EnableWindow(
                 GetDlgItem(PANEL.get(), PREVIOUS as i32),
-                SESSION.with_borrow(|s| s.previous.is_some()) as i32,
+                (CONFIRMING.get() || SESSION.with_borrow(|s| s.previous.is_some())) as i32,
             );
             InvalidateRect(PANEL.get(), null_mut(), 0);
         }
@@ -114,39 +124,84 @@ fn visible() -> bool {
     !panel.is_null() && unsafe { IsWindowVisible(panel) } != 0
 }
 
-pub fn confirm_reset(owner: HWND) {
-    CONFIRMING.set(true);
-    let accepted = unsafe {
-        MessageBoxW(
-            owner,
-            w!("Start a new session and archive the current statistics?"),
-            w!("Reset NetSpeed session"),
-            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST,
-        ) == IDYES
-    };
-    CONFIRMING.set(false);
-    if accepted {
-        SESSION.with_borrow_mut(|session| session.reset());
+pub fn request_reset(owner: HWND, anchor: HWND) {
+    if !visible() {
+        open(owner, anchor);
+    }
+    if visible() {
+        set_confirmation(true);
+        unsafe { SetFocus(GetDlgItem(PANEL.get(), PREVIOUS as i32)) };
+    }
+}
+
+fn finish_reset() {
+    if SESSION.with_borrow_mut(|session| session.reset()) {
         MONITOR.with_borrow_mut(|monitor| {
             monitor.reset_baseline();
             monitor.history.clear();
         });
-        show_history(false);
-        refresh();
+        HISTORY.set(false);
     }
+    set_confirmation(false);
 }
 
 fn show_history(previous: bool) {
     HISTORY.set(previous);
+    update_buttons();
+}
+
+fn set_confirmation(confirming: bool) {
+    CONFIRMING.set(confirming);
+    update_buttons();
+    refresh();
+}
+
+fn hide() {
+    CONFIRMING.set(false);
+    unsafe { ShowWindow(PANEL.get(), SW_HIDE) };
+}
+
+pub fn handle_keys(message: &MSG) -> bool {
+    let panel = PANEL.get();
+    if !(WM_KEYFIRST..=WM_KEYLAST).contains(&message.message) || !visible() {
+        return false;
+    }
+    unsafe {
+        if message.hwnd != panel && IsChild(panel, message.hwnd) == 0 {
+            return false;
+        }
+        if message.message == WM_KEYDOWN && message.wParam == 27 {
+            if CONFIRMING.get() {
+                set_confirmation(false);
+            } else {
+                hide();
+            }
+            return true;
+        }
+        IsDialogMessageW(panel, message) != 0
+    }
+}
+
+fn update_buttons() {
     let panel = PANEL.get();
     if !panel.is_null() {
         unsafe {
             SetWindowTextW(
                 GetDlgItem(panel, PREVIOUS as i32),
-                if previous {
+                if CONFIRMING.get() {
+                    w!("Keep session")
+                } else if HISTORY.get() {
                     w!("Current session")
                 } else {
                     w!("Previous session")
+                },
+            );
+            SetWindowTextW(
+                GetDlgItem(panel, RESET as i32),
+                if CONFIRMING.get() {
+                    w!("Reset now")
+                } else {
+                    w!("Reset session")
                 },
             );
         }
@@ -182,7 +237,8 @@ unsafe fn layout(panel: HWND, anchor: HWND, reveal: bool) {
             top: work.bottom,
             bottom: work.bottom,
         });
-        let x = (rect.right - width).clamp(work.left, work.right - width);
+        let x =
+            (rect.left + (rect.right - rect.left - width) / 2).clamp(work.left, work.right - width);
         let above = rect.top - scale(8) - height;
         let y = if above >= work.top {
             above
@@ -201,19 +257,19 @@ unsafe fn layout(panel: HWND, anchor: HWND, reveal: bool) {
             height,
             SWP_NOACTIVATE | if reveal { SWP_SHOWWINDOW } else { SWP_NOZORDER },
         );
-        if resized {
-            let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, scale(14), scale(14));
+        if resized && !NATIVE_CORNERS.get() {
+            let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, scale(18), scale(18));
             if SetWindowRgn(panel, region, 1) == 0 {
                 DeleteObject(region);
             }
         }
-        for (id, button_x, button_w) in [(PREVIOUS, 16, 139), (RESET, 205, 119)] {
+        for (id, button_x, button_w) in [(PREVIOUS, 16, 132), (RESET, 228, 116)] {
             MoveWindow(
                 GetDlgItem(panel, id as i32),
                 width * button_x / WIDTH,
-                height - scale(44),
+                height * 383 / HEIGHT,
                 width * button_w / WIDTH,
-                scale(28),
+                height * 26 / HEIGHT,
                 1,
             );
         }
@@ -232,7 +288,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         0,
                         w!("BUTTON"),
                         label,
-                        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
                         0,
                         0,
                         0,
@@ -250,18 +306,31 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     );
                 }
             }
-            WM_PAINT => paint(hwnd),
-            WM_ACTIVATE if wp & 0xffff == WA_INACTIVE as usize && !CONFIRMING.get() => {
-                ShowWindow(hwnd, SW_HIDE);
+            WM_PAINT => panel_view::paint(hwnd, HISTORY.get(), CONFIRMING.get()),
+            WM_DRAWITEM if matches!(wp, PREVIOUS | RESET) => {
+                let item = &*(lp as *const DRAWITEMSTRUCT);
+                let label = if wp == RESET {
+                    if CONFIRMING.get() {
+                        "Reset now"
+                    } else {
+                        "Reset session"
+                    }
+                } else if CONFIRMING.get() {
+                    "Keep session"
+                } else if HISTORY.get() {
+                    "Current session"
+                } else {
+                    "Previous session"
+                };
+                panel_view::button(item, label, wp == RESET && CONFIRMING.get());
+                return 1;
             }
-            WM_KEYDOWN if wp == 27 => {
-                ShowWindow(hwnd, SW_HIDE);
-            }
-            WM_CLOSE => {
-                ShowWindow(hwnd, SW_HIDE);
-            }
+            WM_ACTIVATE if wp & 0xffff == WA_INACTIVE as usize => hide(),
+            WM_CLOSE => hide(),
             WM_COMMAND => match wp & 0xffff {
-                RESET => confirm_reset(hwnd),
+                RESET if CONFIRMING.get() => finish_reset(),
+                RESET => request_reset(GetWindow(hwnd, GW_OWNER), null_mut()),
+                PREVIOUS if CONFIRMING.get() => set_confirmation(false),
                 PREVIOUS => {
                     show_history(!HISTORY.get());
                     refresh();
@@ -278,206 +347,73 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     }
 }
 
-unsafe fn paint(hwnd: HWND) {
-    unsafe {
-        let mut ps = PAINTSTRUCT::default();
-        let dc = BeginPaint(hwnd, &mut ps);
-        let mut rect = RECT::default();
-        if !dc.is_null() && GetClientRect(hwnd, &mut rect) != 0 {
-            let background = CreateSolidBrush(COLOR_BG);
-            FillRect(dc, &rect, background);
-            DeleteObject(background);
-            SetBkMode(dc, TRANSPARENT as i32);
-            let scale = |v| v * rect.bottom / HEIGHT;
-            let font = font(scale(13), FW_NORMAL as i32);
-            let heading = self::font(scale(13), FW_SEMIBOLD as i32);
-            let previous = SelectObject(dc, font);
-            let left = rect.right * 16 / WIDTH;
-            let right = rect.right - left;
-            let line = |y, label: &str, value: &str, color: COLORREF| {
-                text(
-                    dc,
-                    (left, scale(y), right, scale(y + 18)),
-                    label,
-                    color,
-                    DT_LEFT,
-                );
-                text(
-                    dc,
-                    (rect.right * 120 / WIDTH, scale(y), right, scale(y + 18)),
-                    value,
-                    COLOR_TEXT,
-                    DT_RIGHT,
-                );
-            };
-            MONITOR.with_borrow(|monitor| {
-                SESSION.with_borrow(|session| {
-                    let previous = HISTORY.get() && session.previous.is_some();
-                    let record = if previous {
-                        session.previous.as_ref().unwrap()
-                    } else {
-                        &session.record
-                    };
-                    SelectObject(dc, heading);
-                    line(
-                        15,
-                        if previous {
-                            "Previous session"
-                        } else {
-                            "Network activity"
-                        },
-                        "",
-                        COLOR_TEXT,
-                    );
-                    SelectObject(dc, font);
-                    let state = if previous {
-                        "Archived"
-                    } else if monitor.paused {
-                        "Paused"
-                    } else if monitor.connected {
-                        "Connected"
-                    } else {
-                        "Disconnected"
-                    };
-                    let adapter = if previous {
-                        record.adapter.as_deref()
-                    } else {
-                        monitor.active.as_deref()
-                    };
-                    line(39, state, adapter.unwrap_or("No adapter"), COLOR_MUTED);
-                    let current = |rate| {
-                        if previous || !monitor.connected || monitor.paused {
-                            "—".into()
-                        } else {
-                            speed(rate)
-                        }
-                    };
-                    line(63, "↓ Download", &current(monitor.rates.down), COLOR_GREEN);
-                    line(83, "↑ Upload", &current(monitor.rates.up), COLOR_BLUE);
-                    let current_ping = (!previous).then_some(monitor.latency).flatten();
-                    line(
-                        103,
-                        "Ping",
-                        &current_ping.map_or("Unavailable".into(), |ms| format!("{ms} ms")),
-                        COLOR_GREEN,
-                    );
-
-                    for (y, title) in [
-                        (134, "Session data usage"),
-                        (230, "Peak speed"),
-                        (304, "Session details"),
-                    ] {
-                        let separator = CreateSolidBrush(0x00483e36);
-                        let border = RECT {
-                            left,
-                            top: scale(y - 7),
-                            right,
-                            bottom: scale(y - 7) + 1,
-                        };
-                        FillRect(dc, &border, separator);
-                        DeleteObject(separator);
-                        SelectObject(dc, heading);
-                        line(y, title, "", COLOR_TEXT);
-                        SelectObject(dc, font);
-                    }
-                    line(156, "Downloaded", &session::bytes(record.down), COLOR_MUTED);
-                    line(176, "Uploaded", &session::bytes(record.up), COLOR_MUTED);
-                    line(
-                        196,
-                        "Total usage",
-                        &session::bytes(record.down.saturating_add(record.up)),
-                        COLOR_TEXT,
-                    );
-                    let peak = |p: &Peak| {
-                        p.at.map_or("—".into(), |at| {
-                            format!("{}   {}", speed(p.speed), session::time(at, "%H:%M:%S"))
-                        })
-                    };
-                    line(252, "Peak download", &peak(&record.peak_down), COLOR_GREEN);
-                    line(272, "Peak upload", &peak(&record.peak_up), COLOR_BLUE);
-                    line(
-                        326,
-                        "Started",
-                        &session::time(record.started, "%d %b %Y  %H:%M:%S"),
-                        COLOR_MUTED,
-                    );
-                    let duration = record.duration;
-                    line(
-                        346,
-                        "Duration",
-                        &format!(
-                            "{:02}:{:02}:{:02}",
-                            duration / 3600,
-                            duration / 60 % 60,
-                            duration % 60
-                        ),
-                        COLOR_MUTED,
-                    );
-                    let ping = &record.ping;
-                    line(
-                        366,
-                        "Ping min / avg / max",
-                        &ping.average().map_or("Unavailable".into(), |avg| {
-                            format!("{} / {avg:.1} / {} ms", ping.min, ping.max)
-                        }),
-                        COLOR_MUTED,
-                    );
-                    if session.storage_error {
-                        line(386, "Unable to save statistics", "", COLOR_MUTED);
-                    }
-                })
-            });
-            SelectObject(dc, previous);
-            DeleteObject(font);
-            DeleteObject(heading);
-        }
-        EndPaint(hwnd, &ps);
-    }
-}
-
-unsafe fn font(size: i32, weight: i32) -> HFONT {
-    unsafe {
-        CreateFontW(
-            -size,
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            4,
-            0,
-            w!("Segoe UI"),
-        )
-    }
-}
-
-unsafe fn text(
-    dc: HDC,
-    (left, top, right, bottom): (i32, i32, i32, i32),
-    value: &str,
-    color: COLORREF,
-    flags: u32,
-) {
-    let mut bounds = RECT {
-        left,
-        top,
-        right,
-        bottom,
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        network::{Bytes, Rates},
+        session::Record,
+        storage::{self, TestRoot},
     };
-    let encoded: Vec<_> = value.encode_utf16().collect();
-    unsafe {
-        SetTextColor(dc, color);
-        DrawTextW(
-            dc,
-            encoded.as_ptr(),
-            encoded.len() as i32,
-            &mut bounds,
-            flags | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+
+    #[test]
+    fn reset_controls_cancel_or_archive_a_live_session() {
+        let _root = TestRoot::new();
+        assert!(register());
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("NetSpeed.Statistics"),
+                w!("NetSpeed reset test"),
+                WS_POPUP,
+                0,
+                0,
+                WIDTH,
+                HEIGHT,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null_mut()),
+                null_mut(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        PANEL.set(hwnd);
+        unsafe {
+            layout(hwnd, null_mut(), true);
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow(hwnd);
+        }
+        SESSION.with_borrow_mut(|session| {
+            session.traffic(
+                Bytes { down: 412, up: 981 },
+                Rates {
+                    down: 412.0,
+                    up: 981.0,
+                },
+                Some("Wi-Fi"),
+            );
+            session.ping(24);
+            session.save();
+        });
+        let select = |id| unsafe { SendMessageW(GetDlgItem(hwnd, id as i32), BM_CLICK, 0, 0) };
+
+        select(RESET);
+        assert!(CONFIRMING.get());
+        select(PREVIOUS);
+        assert!(!CONFIRMING.get());
+        assert!(storage::read::<Record>("previous-session.json").is_none());
+        assert_eq!(storage::read::<Record>("session.json").unwrap().down, 412);
+
+        select(RESET);
+        select(RESET);
+        assert!(!CONFIRMING.get());
+        let archived: Record = storage::read("previous-session.json").unwrap();
+        assert_eq!(
+            (archived.down, archived.up, archived.ping.count),
+            (412, 981, 1)
         );
+        let fresh: Record = storage::read("session.json").unwrap();
+        assert_eq!((fresh.down, fresh.up, fresh.ping.count), (0, 0, 0));
+        assert_eq!((fresh.peak_down.speed, fresh.peak_up.speed), (0.0, 0.0));
+        unsafe { DestroyWindow(hwnd) };
     }
 }

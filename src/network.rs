@@ -13,7 +13,7 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{PostMessageW, WM_APP},
 };
 
-const HISTORY: usize = 56;
+pub const HISTORY_WINDOW: Duration = Duration::from_secs(60);
 pub const PING_READY: u32 = WM_APP + 1;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,23 +28,47 @@ pub struct Rates {
     pub up: f64,
 }
 
+pub struct Sample {
+    pub at: Instant,
+    pub rates: Rates,
+}
+
+pub type History = VecDeque<Sample>;
+
+pub fn chart_peak(history: &History) -> f64 {
+    history
+        .iter()
+        .map(|sample| sample.rates.down.max(sample.rates.up))
+        .fold(0.0, f64::max)
+}
+
 #[derive(Clone)]
 pub struct Adapter {
     pub id: String,
     pub name: String,
+    description: String,
+    kind: &'static str,
+    link_bps: u64,
     index: u32,
     online: bool,
     hardware: bool,
     bytes: Bytes,
 }
 
+pub struct Link {
+    pub description: String,
+    pub kind: &'static str,
+    pub bps: u64,
+}
+
 pub struct Monitor {
     pub adapters: Vec<Adapter>,
     pub selected: Option<String>,
     pub active: Option<String>,
+    pub link: Option<Link>,
     pub connected: bool,
     pub rates: Rates,
-    pub history: VecDeque<Rates>,
+    pub history: History,
     pub latency: Option<u32>,
     pub ping_host: String,
     pub ping_enabled: bool,
@@ -66,9 +90,10 @@ impl Monitor {
             adapters: Vec::new(),
             selected: None,
             active: None,
+            link: None,
             connected: false,
             rates: Rates::default(),
-            history: VecDeque::with_capacity(HISTORY),
+            history: VecDeque::with_capacity(121),
             latency: None,
             ping_host: "1.1.1.1".into(),
             ping_enabled: true,
@@ -102,6 +127,17 @@ impl Monitor {
         };
         let connected = adapter.is_some_and(|adapter| adapter.online);
         let active = adapter.map(|adapter| adapter.name.clone());
+        self.link = adapter
+            .filter(|adapter| adapter.online)
+            .map(|adapter| Link {
+                description: if adapter.description.is_empty() {
+                    adapter.name.clone()
+                } else {
+                    adapter.description.clone()
+                },
+                kind: adapter.kind,
+                bps: adapter.link_bps,
+            });
         let reading = adapter
             .filter(|adapter| adapter.online && !self.paused)
             .map(|adapter| (adapter.id.clone(), adapter.bytes, Instant::now()));
@@ -113,14 +149,18 @@ impl Monitor {
         let old = std::mem::replace(&mut self.baseline, reading);
         let (bytes, rates) = calculate(old.as_ref(), self.baseline.as_ref());
         self.rates = rates;
+        let now = Instant::now();
         if !self.paused {
-            if self.history.len() == HISTORY {
+            while self
+                .history
+                .front()
+                .is_some_and(|sample| now.duration_since(sample.at) > HISTORY_WINDOW)
+            {
                 self.history.pop_front();
             }
-            self.history.push_back(rates);
+            self.history.push_back(Sample { at: now, rates });
         }
 
-        let now = Instant::now();
         if self.baseline.is_some() && self.ping_enabled && now >= self.next_ping {
             let ping = self.ping.get_or_insert_with(|| PingWorker::new(hwnd));
             if !ping.busy
@@ -206,6 +246,18 @@ fn adapters() -> Vec<Adapter> {
                     name: String::from_utf16_lossy(
                         row.Alias.split(|&c| c == 0).next().unwrap_or_default(),
                     ),
+                    description: String::from_utf16_lossy(
+                        row.Description
+                            .split(|&c| c == 0)
+                            .next()
+                            .unwrap_or_default(),
+                    ),
+                    kind: if row.Type == IF_TYPE_IEEE80211 {
+                        "Wi-Fi"
+                    } else {
+                        "Ethernet"
+                    },
+                    link_bps: row.ReceiveLinkSpeed.min(row.TransmitLinkSpeed),
                     index: row.InterfaceIndex,
                     online: row.OperStatus == IfOperStatusUp,
                     hardware: row.InterfaceAndOperStatusFlags._bitfield & 1 != 0,
@@ -308,6 +360,25 @@ mod tests {
         let reply = echo(handle, "127.0.0.1");
         unsafe { IcmpCloseHandle(handle) };
         assert!(reply.is_some());
+    }
+
+    #[test]
+    fn switching_live_interfaces_starts_with_a_fresh_counter() {
+        let mut monitor = Monitor::new();
+        monitor.ping_enabled = false;
+        let available = adapters();
+        assert!(!available.is_empty());
+        for adapter in available.iter().chain(available.first()) {
+            monitor.selected = Some(adapter.id.clone());
+            monitor.reset_baseline();
+            assert_eq!(monitor.sample(null_mut()), Bytes::default());
+            let observed = monitor
+                .adapters
+                .iter()
+                .find(|row| row.id == adapter.id.as_str());
+            assert_eq!(monitor.connected, observed.is_some_and(|row| row.online));
+            assert_eq!(monitor.link.is_some(), monitor.connected);
+        }
     }
 
     #[test]

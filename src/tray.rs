@@ -175,7 +175,7 @@ pub fn menu(hwnd: HWND, point: POINT) {
             STATS => panel::open(hwnd, taskbar::visible_widget()),
             SETTINGS => settings::open(hwnd),
             POSITION => taskbar::reset_position(),
-            SESSION => panel::confirm_reset(hwnd),
+            SESSION => panel::request_reset(hwnd, taskbar::visible_widget()),
             STARTUP => {
                 if let Err(error) = config::set_startup(!config::startup_enabled()) {
                     show_error(hwnd, &format!("Could not change Windows startup. {error}"));

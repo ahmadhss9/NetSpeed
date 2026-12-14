@@ -1,8 +1,10 @@
 #![windows_subsystem = "windows"]
 
 mod config;
+mod draw;
 mod network;
 mod panel;
+mod panel_view;
 mod session;
 mod settings;
 mod storage;
