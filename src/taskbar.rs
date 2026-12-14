@@ -1,4 +1,5 @@
 use crate::network::{MONITOR, PING_READY};
+use crate::{panel, session::SESSION};
 use std::{cell::Cell, ptr::null_mut};
 use windows_sys::{
     Win32::{
@@ -45,6 +46,7 @@ struct Drag {
 
 thread_local! {
     static WIDGET: Cell<HWND> = const { Cell::new(null_mut()) };
+    static CONTROLLER: Cell<HWND> = const { Cell::new(null_mut()) };
     static POSITION: Cell<Option<([u16; 32], u16)>> = const { Cell::new(None) };
     static DRAG: Cell<Option<Drag>> = const { Cell::new(None) };
 }
@@ -52,6 +54,9 @@ thread_local! {
 pub fn run() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        if !panel::register() {
+            return;
+        }
         let instance = GetModuleHandleW(null_mut());
         let classes: [(*const u16, WNDPROC); 2] = [
             (w!("NetSpeed.Controller"), Some(controller)),
@@ -100,9 +105,11 @@ unsafe extern "system" fn controller(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     unsafe {
         match msg {
             WM_CREATE => {
+                CONTROLLER.set(hwnd);
                 POSITION.set(read_position());
                 sync_widget(None);
-                MONITOR.with_borrow_mut(|monitor| monitor.sample(hwnd));
+                sample(hwnd);
+                SESSION.with_borrow_mut(|session| session.save());
                 if SetTimer(hwnd, REFRESH, 750, None) == 0
                     || SetTimer(hwnd, SAMPLE, 1000, None) == 0
                 {
@@ -110,12 +117,14 @@ unsafe extern "system" fn controller(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 }
             }
             WM_TIMER if wp == SAMPLE => {
-                MONITOR.with_borrow_mut(|monitor| monitor.sample(hwnd));
-                repaint_widget();
+                sample(hwnd);
             }
             PING_READY => {
-                MONITOR.with_borrow_mut(|monitor| monitor.receive_ping());
+                if let Some(ping) = MONITOR.with_borrow_mut(|monitor| monitor.receive_ping()) {
+                    SESSION.with_borrow_mut(|session| session.ping(ping));
+                }
                 repaint_widget();
+                panel::refresh();
             }
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_TIMER => {
                 if DRAG.get().is_none() {
@@ -123,6 +132,7 @@ unsafe extern "system" fn controller(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 }
             }
             WM_DESTROY => {
+                SESSION.with_borrow_mut(|session| session.save());
                 WIDGET.with(|window| DestroyWindow(window.replace(null_mut())));
                 PostQuitMessage(0);
             }
@@ -130,6 +140,17 @@ unsafe extern "system" fn controller(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         }
         0
     }
+}
+
+fn sample(hwnd: HWND) {
+    MONITOR.with_borrow_mut(|monitor| {
+        let delta = monitor.sample(hwnd);
+        SESSION.with_borrow_mut(|session| {
+            session.traffic(delta, monitor.rates, monitor.active.as_deref());
+        });
+    });
+    repaint_widget();
+    panel::refresh();
 }
 
 fn repaint_widget() {
@@ -171,6 +192,9 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             WM_LBUTTONUP => {
                 let drag = DRAG.replace(None);
                 ReleaseCapture();
+                if drag.is_some_and(|drag| !drag.moved) {
+                    panel::toggle(CONTROLLER.get(), hwnd);
+                }
                 if let (Some(drag), Some(cursor)) = (drag, cursor())
                     && drag.moved
                 {
@@ -226,6 +250,7 @@ fn sync_widget(preferred: Option<Area>) {
             if !hwnd.is_null() {
                 ShowWindow(hwnd, SW_HIDE);
             }
+            panel::follow(null_mut());
             return;
         };
         if hwnd.is_null() || IsWindow(hwnd) == 0 || GetWindow(hwnd, GW_OWNER) != area.bar {
@@ -293,6 +318,7 @@ fn place(hwnd: HWND, area: Area, x: i32) {
             area.height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
+        panel::follow(hwnd);
     }
 }
 
