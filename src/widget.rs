@@ -1,3 +1,4 @@
+use crate::network::{MONITOR, speed};
 use windows_sys::{
     Win32::{
         Foundation::{COLORREF, HWND, RECT},
@@ -81,18 +82,45 @@ unsafe fn draw(dc: HDC, bounds: RECT) {
         let prior_font = SelectObject(dc, font);
         label(dc, x(7), y(2), "↓", DOWN);
         label(dc, x(7), y(16), "↑", UP);
-        label(dc, x(22), y(2), "— KB/s", TEXT);
-        label(dc, x(22), y(16), "— KB/s", TEXT);
         label(dc, x(177), y(2), "PING", MUTED);
-        label(dc, x(177), y(16), "— ms", DOWN);
-        for (color, level) in [(DOWN, y(23)), (UP, y(25))] {
-            let pen = CreatePen(PS_SOLID, 1, color);
-            SelectObject(dc, pen);
-            MoveToEx(dc, x(98), level, std::ptr::null_mut());
-            LineTo(dc, x(165), level);
-            SelectObject(dc, border);
-            DeleteObject(pen);
-        }
+        MONITOR.with_borrow(|monitor| {
+            let reading = |rate| {
+                if monitor.connected && !monitor.paused {
+                    speed(rate)
+                } else {
+                    "—".into()
+                }
+            };
+            label(dc, x(22), y(2), &reading(monitor.rates.down), TEXT);
+            label(dc, x(22), y(16), &reading(monitor.rates.up), TEXT);
+            let ping = monitor.latency.map_or("—".into(), |ms| format!("{ms} ms"));
+            label(dc, x(177), y(16), &ping, DOWN);
+
+            let maximum = monitor
+                .history
+                .iter()
+                .map(|r| r.down.max(r.up))
+                .fold(1000.0, f64::max);
+            for color in [DOWN, UP] {
+                let pen = CreatePen(PS_SOLID, 1, color);
+                SelectObject(dc, pen);
+                let mut points = [windows_sys::Win32::Foundation::POINT::default(); 56];
+                let len = monitor.history.len();
+                for (i, sample) in monitor.history.iter().enumerate() {
+                    let rate = if color == DOWN {
+                        sample.down
+                    } else {
+                        sample.up
+                    };
+                    let inset = if color == DOWN { 2 } else { 0 };
+                    points[i].x = x(165 - (len - 1 - i) as i32 * 67 / 55);
+                    points[i].y = y(26 - inset) - (f64::from(y(19)) * rate / maximum) as i32;
+                }
+                Polyline(dc, points.as_ptr(), len as i32);
+                SelectObject(dc, border);
+                DeleteObject(pen);
+            }
+        });
 
         SelectObject(dc, prior_font);
         SelectObject(dc, prior_pen);

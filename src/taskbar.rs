@@ -1,3 +1,4 @@
+use crate::network::{MONITOR, PING_READY};
 use std::{cell::Cell, ptr::null_mut};
 use windows_sys::{
     Win32::{
@@ -19,6 +20,7 @@ use windows_sys::{
 };
 
 const REFRESH: usize = 1;
+const SAMPLE: usize = 2;
 const WIDGET_WIDTH: i32 = 216;
 const WIDGET_HEIGHT: i32 = 32;
 
@@ -100,9 +102,20 @@ unsafe extern "system" fn controller(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_CREATE => {
                 POSITION.set(read_position());
                 sync_widget(None);
-                if SetTimer(hwnd, REFRESH, 750, None) == 0 {
+                MONITOR.with_borrow_mut(|monitor| monitor.sample(hwnd));
+                if SetTimer(hwnd, REFRESH, 750, None) == 0
+                    || SetTimer(hwnd, SAMPLE, 1000, None) == 0
+                {
                     return -1;
                 }
+            }
+            WM_TIMER if wp == SAMPLE => {
+                MONITOR.with_borrow_mut(|monitor| monitor.sample(hwnd));
+                repaint_widget();
+            }
+            PING_READY => {
+                MONITOR.with_borrow_mut(|monitor| monitor.receive_ping());
+                repaint_widget();
             }
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_TIMER => {
                 if DRAG.get().is_none() {
@@ -116,6 +129,13 @@ unsafe extern "system" fn controller(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }
         0
+    }
+}
+
+fn repaint_widget() {
+    let widget = WIDGET.get();
+    if !widget.is_null() && unsafe { IsWindowVisible(widget) } != 0 {
+        unsafe { windows_sys::Win32::Graphics::Gdi::InvalidateRect(widget, null_mut(), 0) };
     }
 }
 
