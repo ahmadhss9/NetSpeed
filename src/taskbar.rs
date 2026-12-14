@@ -1,5 +1,5 @@
 use crate::network::{MONITOR, PING_READY};
-use crate::{config::CONFIG, panel, session::SESSION, settings, tray};
+use crate::{config::CONFIG, panel, session::SESSION, settings, storage, tray};
 use std::{cell::Cell, ptr::null_mut};
 use windows_sys::{
     Win32::{
@@ -251,8 +251,10 @@ pub fn visible_widget() -> HWND {
 
 pub fn reset_position() {
     POSITION.set(None);
-    if let Some(path) = position_path() {
-        let _ = std::fs::remove_file(path);
+    for name in ["position.json", "position"] {
+        if let Some(path) = storage::path(name) {
+            let _ = std::fs::remove_file(path);
+        }
     }
     sync_widget(None);
 }
@@ -503,7 +505,8 @@ fn area(bar: HWND) -> Option<Area> {
         .filter_map(|class| rect(FindWindowExW(bar, null_mut(), class, null_mut())))
         .filter(|r| r.left > screen.left && r.left < screen.right && r.right > r.left)
         .map(|r| r.left)
-        .min()?;
+        .min()
+        .or_else(|| crate::tray_bounds::tray_left(bar, screen))?;
         let first = screen.left.max(info.monitorInfo.rcMonitor.left) + scale(6);
         let last = tray.min(info.monitorInfo.rcMonitor.right) - scale(6) - width;
         (last >= first).then_some(Area {
@@ -534,38 +537,19 @@ fn cursor() -> Option<POINT> {
     (unsafe { GetCursorPos(&mut at) } != 0).then_some(at)
 }
 
-fn position_path() -> Option<std::path::PathBuf> {
-    Some(
-        std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-            .join("NetSpeed")
-            .join("position"),
-    )
-}
-
 fn read_position() -> Option<([u16; 32], u16)> {
-    let text = std::fs::read_to_string(position_path()?).ok()?;
-    let (name, fraction) = text.trim_end().split_once('\n')?;
+    let (name, fraction): (String, u16) = storage::read("position.json").or_else(|| {
+        let text = std::fs::read_to_string(storage::path("position")?).ok()?;
+        let (name, fraction) = text.trim_end().split_once('\n')?;
+        Some((name.to_owned(), fraction.parse().ok()?))
+    })?;
     let mut device = [0; 32];
     let name: Vec<_> = name.encode_utf16().collect();
     device.get_mut(..name.len())?.copy_from_slice(&name);
-    Some((device, fraction.parse().ok()?))
+    Some((device, fraction))
 }
 
 fn save_position((device, fraction): ([u16; 32], u16)) {
-    let Some(path) = position_path() else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-        let name = String::from_utf16_lossy(&device);
-        let temporary = path.with_extension("tmp");
-        if std::fs::write(
-            &temporary,
-            format!("{}\n{fraction}", name.trim_end_matches('\0')),
-        )
-        .is_ok()
-        {
-            let _ = std::fs::rename(temporary, path);
-        }
-    }
+    let name = String::from_utf16_lossy(&device);
+    let _ = storage::write("position.json", &(name.trim_end_matches('\0'), fraction));
 }

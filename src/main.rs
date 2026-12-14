@@ -8,6 +8,7 @@ mod settings;
 mod storage;
 mod taskbar;
 mod tray;
+mod tray_bounds;
 mod widget;
 
 fn main() {
