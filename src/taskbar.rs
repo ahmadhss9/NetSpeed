@@ -1,13 +1,16 @@
 use crate::network::{MONITOR, PING_READY};
-use crate::{panel, session::SESSION};
+use crate::{config::CONFIG, panel, session::SESSION, settings, tray};
 use std::{cell::Cell, ptr::null_mut};
 use windows_sys::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Foundation::{
+            CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT,
+            WPARAM,
+        },
         Graphics::Gdi::{
             GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFOEXW, MonitorFromWindow,
         },
-        System::LibraryLoader::GetModuleHandleW,
+        System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
         UI::{
             HiDpi::{
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
@@ -22,8 +25,9 @@ use windows_sys::{
 
 const REFRESH: usize = 1;
 const SAMPLE: usize = 2;
-const WIDGET_WIDTH: i32 = 216;
 const WIDGET_HEIGHT: i32 = 32;
+const OPEN: u32 = WM_APP + 2;
+const OPEN_SETTINGS: u32 = WM_APP + 5;
 
 #[derive(Clone, Copy)]
 struct Area {
@@ -47,14 +51,51 @@ struct Drag {
 thread_local! {
     static WIDGET: Cell<HWND> = const { Cell::new(null_mut()) };
     static CONTROLLER: Cell<HWND> = const { Cell::new(null_mut()) };
+    static SHELL_CREATED: Cell<u32> = const { Cell::new(0) };
+    static RECOVERY_BLOCKED: Cell<bool> = const { Cell::new(false) };
     static POSITION: Cell<Option<([u16; 32], u16)>> = const { Cell::new(None) };
     static DRAG: Cell<Option<Drag>> = const { Cell::new(None) };
 }
 
 pub fn run() {
+    let command = std::env::args_os().nth(1);
+    let command = command.as_deref();
+    let exit = command == Some("--exit".as_ref());
+    let settings = command == Some("--settings".as_ref());
+    unsafe {
+        let mutex = CreateMutexW(
+            null_mut(),
+            0,
+            w!("NetSpeed.9BC69C02-3BC2-442E-B309-D818A5E66EBB"),
+        );
+        let already_running = GetLastError() == ERROR_ALREADY_EXISTS;
+        if mutex.is_null() {
+            return;
+        }
+        if already_running || exit {
+            let window = FindWindowW(w!("NetSpeed.Controller"), null_mut());
+            if !window.is_null() && command != Some("--startup".as_ref()) {
+                let message = if exit {
+                    WM_CLOSE
+                } else if settings {
+                    OPEN_SETTINGS
+                } else {
+                    OPEN
+                };
+                PostMessageW(window, message, 0, 0);
+            }
+            CloseHandle(mutex);
+            return;
+        }
+        run_windows(settings);
+        CloseHandle(mutex);
+    }
+}
+
+fn run_windows(open_settings: bool) {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        if !panel::register() {
+        if !panel::register() || !settings::register() {
             return;
         }
         let instance = GetModuleHandleW(null_mut());
@@ -92,11 +133,18 @@ pub fn run() {
         if window.is_null() {
             return;
         }
+        if open_settings {
+            settings::open(window);
+        } else if !CONFIG.with_borrow(|c| c.silent) {
+            panel::open(window, visible_widget());
+        }
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
+            if !settings::handle_keys(&message) {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
         }
     }
 }
@@ -106,13 +154,14 @@ unsafe extern "system" fn controller(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         match msg {
             WM_CREATE => {
                 CONTROLLER.set(hwnd);
+                SHELL_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
                 POSITION.set(read_position());
+                tray::install(hwnd);
+                apply_monitor_config(hwnd);
                 sync_widget(None);
                 sample(hwnd);
                 SESSION.with_borrow_mut(|session| session.save());
-                if SetTimer(hwnd, REFRESH, 750, None) == 0
-                    || SetTimer(hwnd, SAMPLE, 1000, None) == 0
-                {
+                if SetTimer(hwnd, REFRESH, 750, None) == 0 {
                     return -1;
                 }
             }
@@ -126,12 +175,40 @@ unsafe extern "system" fn controller(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 repaint_widget();
                 panel::refresh();
             }
+            OPEN => panel::open(hwnd, visible_widget()),
+            OPEN_SETTINGS => settings::open(hwnd),
+            tray::MESSAGE => tray::notify(hwnd, wp, lp),
+            settings::APPLY => {
+                if CONFIG.with_borrow(|c| c.recover) {
+                    RECOVERY_BLOCKED.set(false);
+                }
+                apply_monitor_config(hwnd);
+                sync_widget(None);
+                let widget = WIDGET.get();
+                if !widget.is_null() {
+                    apply_opacity(widget);
+                }
+                sample(hwnd);
+            }
+            m if m != 0 && m == SHELL_CREATED.get() => {
+                tray::install(hwnd);
+                RECOVERY_BLOCKED.set(!CONFIG.with_borrow(|c| c.recover));
+                sync_widget(None);
+            }
+            WM_POWERBROADCAST => {
+                if matches!(wp, 4 | 7 | 18) {
+                    MONITOR.with_borrow_mut(|monitor| monitor.reset_baseline());
+                }
+                return 1;
+            }
+            WM_ENDSESSION if wp != 0 => SESSION.with_borrow_mut(|session| session.save()),
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_TIMER => {
                 if DRAG.get().is_none() {
                     sync_widget(None);
                 }
             }
             WM_DESTROY => {
+                tray::remove(hwnd);
                 SESSION.with_borrow_mut(|session| session.save());
                 WIDGET.with(|window| DestroyWindow(window.replace(null_mut())));
                 PostQuitMessage(0);
@@ -140,6 +217,44 @@ unsafe extern "system" fn controller(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         }
         0
     }
+}
+
+fn apply_monitor_config(hwnd: HWND) {
+    CONFIG.with_borrow(|config| {
+        MONITOR.with_borrow_mut(|monitor| {
+            if monitor.selected != config.adapter || monitor.paused != config.paused {
+                monitor.reset_baseline();
+            } else if monitor.ping_enabled != config.ping
+                || monitor.ping_host != config.host
+                || monitor.ping_interval.as_secs() != u64::from(config.ping_seconds)
+            {
+                monitor.invalidate_ping();
+            }
+            monitor.selected = config.adapter.clone();
+            monitor.paused = config.paused;
+            monitor.ping_enabled = config.ping;
+            monitor.ping_host.clone_from(&config.host);
+            monitor.ping_interval = std::time::Duration::from_secs(u64::from(config.ping_seconds));
+        });
+        unsafe { SetTimer(hwnd, SAMPLE, config.sample_ms, None) };
+    });
+}
+
+pub fn visible_widget() -> HWND {
+    let widget = WIDGET.get();
+    if !widget.is_null() && unsafe { IsWindowVisible(widget) } != 0 {
+        widget
+    } else {
+        null_mut()
+    }
+}
+
+pub fn reset_position() {
+    POSITION.set(None);
+    if let Some(path) = position_path() {
+        let _ = std::fs::remove_file(path);
+    }
+    sync_widget(None);
 }
 
 fn sample(hwnd: HWND) {
@@ -223,6 +338,11 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
             }
             WM_CAPTURECHANGED => DRAG.set(None),
+            WM_RBUTTONUP => {
+                if let Some(point) = cursor() {
+                    tray::menu(CONTROLLER.get(), point);
+                }
+            }
             WM_NCDESTROY => {
                 if WIDGET.get() == hwnd {
                     WIDGET.set(null_mut());
@@ -246,7 +366,9 @@ fn sync_widget(preferred: Option<Area>) {
 
     unsafe {
         let mut hwnd = WIDGET.get();
-        let Some(area) = area else {
+        let Some(area) = area
+            .filter(|_| CONFIG.with_borrow(|config| config.show_widget) && !RECOVERY_BLOCKED.get())
+        else {
             if !hwnd.is_null() {
                 ShowWindow(hwnd, SW_HIDE);
             }
@@ -275,9 +397,7 @@ fn sync_widget(preferred: Option<Area>) {
                 return;
             }
             WIDGET.set(hwnd);
-            if SetLayeredWindowAttributes(hwnd, crate::widget::KEY, 237, LWA_COLORKEY | LWA_ALPHA)
-                == 0
-            {
+            if !apply_opacity(hwnd) {
                 DestroyWindow(hwnd);
                 return;
             }
@@ -290,6 +410,13 @@ fn sync_widget(preferred: Option<Area>) {
             + (i64::from(area.last - area.first) * i64::from(fraction) / i64::from(u16::MAX))
                 as i32;
         place(hwnd, area, x);
+    }
+}
+
+fn apply_opacity(hwnd: HWND) -> bool {
+    let alpha = CONFIG.with_borrow(|c| (u16::from(c.opacity) * 255 / 100) as u8);
+    unsafe {
+        SetLayeredWindowAttributes(hwnd, crate::widget::KEY, alpha, LWA_COLORKEY | LWA_ALPHA) != 0
     }
 }
 
@@ -362,7 +489,7 @@ fn area(bar: HWND) -> Option<Area> {
         let visible = screen.bottom.min(info.monitorInfo.rcMonitor.bottom) - screen_y;
         let dpi = GetDpiForWindow(bar).max(96) as i32;
         let scale = |value| (value * dpi + 48) / 96;
-        let width = scale(WIDGET_WIDTH);
+        let width = scale(CONFIG.with_borrow(|c| i32::from(c.width)));
         let height = scale(WIDGET_HEIGHT).min(bar_height - scale(4));
         if height < scale(24) || visible < height {
             return None;

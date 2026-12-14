@@ -1,0 +1,183 @@
+use crate::storage;
+use serde::{Deserialize, Serialize};
+use std::{cell::RefCell, ffi::OsStr, io, os::windows::ffi::OsStrExt, ptr::null_mut};
+use windows_sys::{
+    Win32::{Foundation::ERROR_FILE_NOT_FOUND, System::Registry::*},
+    w,
+};
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+pub enum Theme {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+pub enum Unit {
+    #[default]
+    Auto,
+    Kilobytes,
+    Megabytes,
+    Megabits,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub silent: bool,
+    pub show_widget: bool,
+    pub recover: bool,
+    pub adapter: Option<String>,
+    pub down: bool,
+    pub up: bool,
+    pub ping: bool,
+    pub host: String,
+    pub theme: Theme,
+    pub opacity: u8,
+    pub graph: bool,
+    pub down_color: u32,
+    pub up_color: u32,
+    pub text_size: u16,
+    pub width: u16,
+    pub sample_ms: u32,
+    pub unit: Unit,
+    pub ping_seconds: u32,
+    pub paused: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            silent: true,
+            show_widget: true,
+            recover: true,
+            adapter: None,
+            down: true,
+            up: true,
+            ping: true,
+            host: "1.1.1.1".into(),
+            theme: Theme::Dark,
+            opacity: 93,
+            graph: true,
+            down_color: 0x49e390,
+            up_color: 0x58a9ff,
+            text_size: 11,
+            width: 216,
+            sample_ms: 1000,
+            unit: Unit::Auto,
+            ping_seconds: 5,
+            paused: false,
+        }
+    }
+}
+
+thread_local! {
+    pub static CONFIG: RefCell<Config> = RefCell::new(Config::load());
+}
+
+impl Config {
+    fn load() -> Self {
+        let mut config: Self = storage::read("settings.json").unwrap_or_default();
+        config.opacity = config.opacity.clamp(30, 100);
+        config.text_size = config.text_size.clamp(9, 13);
+        config.width = config.width.clamp(200, 360);
+        config.ping_seconds = config.ping_seconds.clamp(2, 120);
+        if ![500, 1000, 2000, 5000].contains(&config.sample_ms) {
+            config.sample_ms = 1000;
+        }
+        if config.host.trim().is_empty() {
+            config.host = Self::default().host;
+        }
+        config
+    }
+
+    pub fn save(&self) -> io::Result<()> {
+        storage::write("settings.json", self)
+    }
+
+    pub fn present_speed(&self, speed: f64) -> String {
+        match self.unit {
+            Unit::Auto => crate::network::speed(speed),
+            Unit::Kilobytes => format!("{:.1} KB/s", speed / 1_000.0),
+            Unit::Megabytes => format!("{:.2} MB/s", speed / 1_000_000.0),
+            Unit::Megabits => format!("{:.2} Mbps", speed * 8.0 / 1_000_000.0),
+        }
+    }
+
+    pub fn light(&self) -> bool {
+        match self.theme {
+            Theme::Dark => false,
+            Theme::Light => true,
+            Theme::System => {
+                let mut value = 0u32;
+                let mut size = std::mem::size_of::<u32>() as u32;
+                let status = unsafe {
+                    RegGetValueW(
+                        HKEY_CURRENT_USER,
+                        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+                        w!("SystemUsesLightTheme"),
+                        RRF_RT_REG_DWORD,
+                        null_mut(),
+                        (&mut value as *mut u32).cast(),
+                        &mut size,
+                    )
+                };
+                status == 0 && value != 0
+            }
+        }
+    }
+}
+
+pub fn wide(text: &OsStr) -> Vec<u16> {
+    text.encode_wide().chain([0]).collect()
+}
+
+const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+
+pub fn startup_enabled() -> bool {
+    let mut size = 0;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            RUN,
+            w!("NetSpeed"),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            null_mut(),
+            &mut size,
+        ) == 0
+    }
+}
+
+pub fn set_startup(enabled: bool) -> io::Result<()> {
+    let status = if enabled {
+        let exe = std::env::current_exe()?;
+        let mut command = wide(OsStr::new("\""));
+        command.pop();
+        command.extend(exe.as_os_str().encode_wide());
+        command.extend(wide(OsStr::new("\" --startup")));
+        unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                RUN,
+                w!("NetSpeed"),
+                REG_SZ,
+                command.as_ptr().cast(),
+                (command.len() * 2) as u32,
+            )
+        }
+    } else {
+        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, w!("NetSpeed")) }
+    };
+    if status == 0 || (!enabled && status == ERROR_FILE_NOT_FOUND) {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(status as i32))
+    }
+}
+
+pub fn color(value: u32) -> u32 {
+    ((value & 0xff) << 16) | (value & 0x00ff00) | ((value >> 16) & 0xff)
+}
