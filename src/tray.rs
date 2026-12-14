@@ -183,9 +183,17 @@ pub fn menu(hwnd: HWND, point: POINT) {
             }
             PAUSE => change(hwnd, |config| config.paused = !config.paused),
             ABOUT => {
+                let summary = wide(
+                    concat!(
+                        "NetSpeed ",
+                        env!("CARGO_PKG_VERSION"),
+                        "\nNative Windows taskbar network monitor."
+                    )
+                    .as_ref(),
+                );
                 MessageBoxW(
                     hwnd,
-                    w!("NetSpeed 0.1.0\nNative Windows taskbar network monitor."),
+                    summary.as_ptr(),
                     w!("About NetSpeed"),
                     MB_OK | MB_ICONINFORMATION,
                 );

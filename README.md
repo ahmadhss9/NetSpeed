@@ -4,7 +4,7 @@ NetSpeed is a native Windows taskbar network monitor. Its taskbar widget display
 
 ## Install
 
-Run `dist/NetSpeed-Setup-0.1.0-x64.exe` on 64-bit Windows 11 or Windows 10. Setup installs for the current user and enables sign-in startup by default. The app starts quietly and does not need a separately installed Rust or Visual C++ runtime. `dist/NetSpeed.exe` is the standalone build.
+Run `dist/NetSpeed-Setup-0.1.1-x64.exe` on 64-bit Windows 11 or Windows 10. Setup installs for the current user and enables sign-in startup by default. The app starts quietly and does not need a separately installed Rust or Visual C++ runtime. `dist/NetSpeed.exe` is the standalone build.
 
 Windows Settings → Apps can remove NetSpeed, its startup registration, and its saved configuration and statistics. Close NetSpeed from the notification-area menu before uninstalling.
 
@@ -12,7 +12,7 @@ Windows Settings → Apps can remove NetSpeed, its startup registration, and its
 
 Automatic mode follows one active physical Wi-Fi or Ethernet adapter, preferring the adapter used by the system route. Choose a specific adapter in Settings or from the tray menu. Windows interface octet counters include local traffic. NetSpeed discards the first delta after changing interfaces, reconnecting, or resuming monitoring so it cannot add counters from the wrong time window. Ping uses the Windows route to an IPv4 address or an IPv4-capable DNS hostname. Its results are independent of the selected traffic counter.
 
-Each launch starts a new session. NetSpeed checkpoints the active session every 30 seconds and saves it on normal exit. The panel’s **Previous session** button shows the recovered or archived checkpoint. Reset Session asks for confirmation and archives the current session before clearing totals, peaks, and latency statistics.
+Click the widget to see a 60-second activity graph and side-by-side download and upload statistics. Each launch starts a new session. NetSpeed checkpoints it every 30 seconds and saves it on normal exit. **Previous session** shows the recovered or archived checkpoint. **Reset session** opens a confirmation in the flyout. **Reset now** archives the current session and clears totals, peaks, and latency statistics. **Keep session** dismisses the confirmation.
 
 Data lives in `%LOCALAPPDATA%\NetSpeed`. Settings, widget placement, and the two session records use JSON.
 
