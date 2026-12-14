@@ -1,5 +1,6 @@
 use crate::{
     config::{self, CONFIG, Theme, Unit, wide},
+    draw,
     network::MONITOR,
     taskbar,
 };
@@ -9,9 +10,9 @@ use std::{
 };
 use windows_sys::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::{
-            COLOR_BTNFACE, DEFAULT_GUI_FONT, GetMonitorInfoW, GetStockObject,
+            COLOR_BTNFACE, DeleteObject, FW_NORMAL, GetMonitorInfoW, HFONT,
             MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
         },
         System::LibraryLoader::GetModuleHandleW,
@@ -52,6 +53,8 @@ const PAUSE: usize = 43;
 thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(null_mut()) };
     static ADAPTER_IDS: RefCell<Vec<Option<String>>> = const { RefCell::new(Vec::new()) };
+    static CONTROLS: RefCell<Vec<ControlLayout>> = const { RefCell::new(Vec::new()) };
+    static FONT: Cell<HFONT> = const { Cell::new(null_mut()) };
 }
 
 pub fn register() -> bool {
@@ -132,7 +135,24 @@ pub fn open(owner: HWND) {
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
-            WM_CREATE => create_controls(hwnd),
+            WM_CREATE => {
+                FONT.set(draw::font(s(GetDpiForWindow(hwnd).max(96), 12), FW_NORMAL));
+                create_controls(hwnd);
+            }
+            WM_DPICHANGED => {
+                let suggested = &*(lp as *const RECT);
+                let dpi = (wp >> 16) as u16;
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                scale_controls(u32::from(dpi));
+            }
             WM_CLOSE => {
                 DestroyWindow(hwnd);
             }
@@ -152,6 +172,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             },
             WM_NCDESTROY => {
                 WINDOW.set(null_mut());
+                CONTROLS.with_borrow_mut(Vec::clear);
+                DeleteObject(FONT.replace(null_mut()));
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
@@ -173,7 +195,36 @@ fn error(hwnd: HWND, message: &str) {
 }
 
 fn s(dpi: u32, value: i32) -> i32 {
-    value * dpi as i32 / 96
+    (value * dpi as i32 + 48) / 96
+}
+
+#[derive(Clone, Copy)]
+struct ControlLayout {
+    hwnd: HWND,
+    bounds: [i32; 4],
+    dropdown: bool,
+}
+
+fn scale_controls(dpi: u32) {
+    let font = draw::font(s(dpi, 12), FW_NORMAL);
+    let old = FONT.replace(font);
+    CONTROLS.with_borrow(|controls| {
+        for &ControlLayout {
+            hwnd,
+            bounds: [x, y, width, height],
+            dropdown,
+        } in controls
+        {
+            unsafe {
+                SendMessageW(hwnd, WM_SETFONT, font as WPARAM, 0);
+                if dropdown {
+                    SendMessageW(hwnd, CB_SETDROPPEDWIDTH, s(dpi, 235) as WPARAM, 0);
+                }
+                MoveWindow(hwnd, s(dpi, x), s(dpi, y), s(dpi, width), s(dpi, height), 1);
+            }
+        }
+    });
+    unsafe { DeleteObject(old) };
 }
 
 struct Form {
@@ -206,12 +257,16 @@ impl Form {
                 GetModuleHandleW(null_mut()),
                 null_mut(),
             );
-            SendMessageW(
-                hwnd,
-                WM_SETFONT,
-                GetStockObject(DEFAULT_GUI_FONT) as WPARAM,
-                1,
-            );
+            if !hwnd.is_null() {
+                CONTROLS.with_borrow_mut(|controls| {
+                    controls.push(ControlLayout {
+                        hwnd,
+                        bounds: [x, y, width, height],
+                        dropdown: false,
+                    })
+                });
+                SendMessageW(hwnd, WM_SETFONT, FONT.get() as WPARAM, 1);
+            }
             hwnd
         }
     }
@@ -252,6 +307,11 @@ impl Form {
             WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
             [x + 126, y, 125, 220],
         );
+        CONTROLS.with_borrow_mut(|controls| {
+            if let Some(control) = controls.last_mut().filter(|control| control.hwnd == hwnd) {
+                control.dropdown = true;
+            }
+        });
         unsafe {
             for value in values {
                 let label = wide(value.as_ref());

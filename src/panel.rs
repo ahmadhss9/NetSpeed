@@ -25,6 +25,7 @@ use windows_sys::{
 
 const RESET: usize = 100;
 const PREVIOUS: usize = 101;
+const REANCHOR: u32 = WM_APP + 6;
 
 thread_local! {
     static PANEL: Cell<HWND> = const { Cell::new(null_mut()) };
@@ -257,8 +258,17 @@ unsafe fn layout(panel: HWND, anchor: HWND, reveal: bool) {
             height,
             SWP_NOACTIVATE | if reveal { SWP_SHOWWINDOW } else { SWP_NOZORDER },
         );
-        if resized && !NATIVE_CORNERS.get() {
-            let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, scale(18), scale(18));
+        if resized || reveal {
+            resize_controls(panel, width, height, dpi);
+        }
+    }
+}
+
+fn resize_controls(panel: HWND, width: i32, height: i32, dpi: u32) {
+    unsafe {
+        if !NATIVE_CORNERS.get() {
+            let corner = (18 * dpi / 96) as i32;
+            let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, corner, corner);
             if SetWindowRgn(panel, region, 1) == 0 {
                 DeleteObject(region);
             }
@@ -307,6 +317,25 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
             }
             WM_PAINT => panel_view::paint(hwnd, HISTORY.get(), CONFIRMING.get()),
+            WM_DPICHANGED => {
+                let suggested = &*(lp as *const RECT);
+                let width = suggested.right - suggested.left;
+                let height = suggested.bottom - suggested.top;
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    suggested.left,
+                    suggested.top,
+                    width,
+                    height,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                resize_controls(hwnd, width, height, (wp >> 16) as u16 as u32);
+                if FOLLOW_WIDGET.get() {
+                    PostMessageW(hwnd, REANCHOR, 0, 0);
+                }
+            }
+            REANCHOR => follow(taskbar::visible_widget()),
             WM_DRAWITEM if matches!(wp, PREVIOUS | RESET) => {
                 let item = &*(lp as *const DRAWITEMSTRUCT);
                 let label = if wp == RESET {
