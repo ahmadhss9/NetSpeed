@@ -76,7 +76,7 @@ pub fn open(owner: HWND, anchor: HWND) {
             }
             PANEL.set(panel);
         }
-        HISTORY.set(false);
+        show_history(false);
         FOLLOW_WIDGET.set(!anchor.is_null());
         layout(panel, anchor, true);
         SetForegroundWindow(panel);
@@ -121,7 +121,7 @@ pub fn confirm_reset(owner: HWND) {
             owner,
             w!("Start a new session and archive the current statistics?"),
             w!("Reset NetSpeed session"),
-            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST,
         ) == IDYES
     };
     CONFIRMING.set(false);
@@ -131,8 +131,25 @@ pub fn confirm_reset(owner: HWND) {
             monitor.reset_baseline();
             monitor.history.clear();
         });
-        HISTORY.set(false);
+        show_history(false);
         refresh();
+    }
+}
+
+fn show_history(previous: bool) {
+    HISTORY.set(previous);
+    let panel = PANEL.get();
+    if !panel.is_null() {
+        unsafe {
+            SetWindowTextW(
+                GetDlgItem(panel, PREVIOUS as i32),
+                if previous {
+                    w!("Current session")
+                } else {
+                    w!("Previous session")
+                },
+            );
+        }
     }
 }
 
@@ -246,16 +263,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             WM_COMMAND => match wp & 0xffff {
                 RESET => confirm_reset(hwnd),
                 PREVIOUS => {
-                    let previous = !HISTORY.get();
-                    HISTORY.set(previous);
-                    SetWindowTextW(
-                        GetDlgItem(hwnd, PREVIOUS as i32),
-                        if previous {
-                            w!("Current session")
-                        } else {
-                            w!("Previous session")
-                        },
-                    );
+                    show_history(!HISTORY.get());
                     refresh();
                 }
                 _ => {}

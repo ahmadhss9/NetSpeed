@@ -52,6 +52,7 @@ thread_local! {
     static WIDGET: Cell<HWND> = const { Cell::new(null_mut()) };
     static CONTROLLER: Cell<HWND> = const { Cell::new(null_mut()) };
     static SHELL_CREATED: Cell<u32> = const { Cell::new(0) };
+    static SHELL: Cell<HWND> = const { Cell::new(null_mut()) };
     static RECOVERY_BLOCKED: Cell<bool> = const { Cell::new(false) };
     static POSITION: Cell<Option<([u16; 32], u16)>> = const { Cell::new(None) };
     static DRAG: Cell<Option<Drag>> = const { Cell::new(None) };
@@ -155,6 +156,7 @@ unsafe extern "system" fn controller(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             WM_CREATE => {
                 CONTROLLER.set(hwnd);
                 SHELL_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
+                SHELL.set(FindWindowW(w!("Shell_TrayWnd"), null_mut()));
                 POSITION.set(read_position());
                 tray::install(hwnd);
                 apply_monitor_config(hwnd);
@@ -192,7 +194,12 @@ unsafe extern "system" fn controller(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             }
             m if m != 0 && m == SHELL_CREATED.get() => {
                 tray::install(hwnd);
-                RECOVERY_BLOCKED.set(!CONFIG.with_borrow(|c| c.recover));
+                let shell = FindWindowW(w!("Shell_TrayWnd"), null_mut());
+                let old_shell = SHELL.replace(shell);
+                if !old_shell.is_null() && old_shell != shell && !CONFIG.with_borrow(|c| c.recover)
+                {
+                    RECOVERY_BLOCKED.set(true);
+                }
                 sync_widget(None);
             }
             WM_POWERBROADCAST => {
