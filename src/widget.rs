@@ -61,7 +61,11 @@ pub fn render(hwnd: HWND) {
             let dc = surface.dc;
             let prominent = draw::font(y(i32::from(config.text_size) + 2), FW_MEDIUM);
             let quiet = draw::font(y(i32::from(config.text_size).saturating_sub(1)), FW_NORMAL);
+            let row_height = y(17);
             let original = unsafe { SelectObject(dc, prominent) };
+            let number_baseline = centered_baseline(dc, row_height);
+            unsafe { SelectObject(dc, quiet) };
+            let unit_shift = number_baseline - centered_baseline(dc, row_height);
             for (i, (enabled, arrow, value)) in [
                 (config.down, "↓", monitor.rates.down),
                 (config.up, "↑", monitor.rates.up),
@@ -73,7 +77,7 @@ pub fn render(hwnd: HWND) {
                     continue;
                 }
                 let top = if i == 0 { y(3) } else { y(20) };
-                let bottom = top + y(17);
+                let bottom = top + row_height;
                 let shown = if monitor.connected && !monitor.paused {
                     config.present_speed(value)
                 } else {
@@ -98,7 +102,12 @@ pub fn render(hwnd: HWND) {
                 unsafe { SelectObject(dc, quiet) };
                 text(
                     dc,
-                    bounds(metric_right - y(32), top, metric_right - y(5), bottom),
+                    bounds(
+                        metric_right - y(32),
+                        top + unit_shift,
+                        metric_right - y(5),
+                        bottom + unit_shift,
+                    ),
                     unit,
                     muted,
                     DT_LEFT,
@@ -163,6 +172,14 @@ pub fn render(hwnd: HWND) {
             );
         }
     });
+}
+
+fn centered_baseline(dc: HDC, row_height: i32) -> i32 {
+    let mut metrics = TEXTMETRICW::default();
+    if unsafe { GetTextMetricsW(dc, &mut metrics) } == 0 {
+        return row_height / 2;
+    }
+    (row_height - metrics.tmHeight) / 2 + metrics.tmAscent
 }
 
 pub fn validate(hwnd: HWND) {
