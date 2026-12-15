@@ -35,9 +35,15 @@ pub struct Sample {
 
 pub type History = VecDeque<Sample>;
 
-pub fn chart_peak(history: &History) -> f64 {
-    history
-        .iter()
+pub fn recent_samples(history: &History, window: Duration) -> impl Iterator<Item = &Sample> {
+    let latest = history.back().map(|sample| sample.at);
+    history.iter().skip_while(move |sample| {
+        latest.is_some_and(|at| at.saturating_duration_since(sample.at) > window)
+    })
+}
+
+pub fn chart_peak(history: &History, window: Duration) -> f64 {
+    recent_samples(history, window)
         .map(|sample| sample.rates.down.max(sample.rates.up))
         .fold(0.0, f64::max)
 }

@@ -411,13 +411,7 @@ fn create_controls(hwnd: HWND) {
             190,
             &c.text_size.to_string(),
         );
-        form.field(
-            WIDTH,
-            "Width (140–360 px)",
-            right,
-            220,
-            &c.width.to_string(),
-        );
+        form.field(WIDTH, "Base width (px)", right, 220, &c.width.to_string());
         form.control(
             w!("BUTTON"),
             RESET,

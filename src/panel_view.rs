@@ -1,7 +1,7 @@
 use crate::{
     config::{CONFIG, Config, color},
     draw::{self, Surface, bounds, fill, mix, rgb, text},
-    network::{MONITOR, Monitor, chart_peak},
+    network::{HISTORY_WINDOW, MONITOR, Monitor, chart_peak},
     session::{self, Record, SESSION, Session},
 };
 use windows_sys::Win32::{
@@ -306,14 +306,19 @@ impl<'a> View<'a> {
             self.label([24, 115, 336, 143], &span, self.colors.primary, DT_LEFT);
             return;
         }
-        let peak = chart_peak(&monitor.history);
+        let peak = chart_peak(&monitor.history, HISTORY_WINDOW);
         self.label(
             [24, 80, 270, 99],
             &format!("Peak {}", config.present_speed(peak)),
             self.colors.quiet,
             DT_LEFT,
         );
-        self.label([280, 80, 336, 99], "60 s", self.colors.quiet, DT_RIGHT);
+        self.label(
+            [280, 80, 336, 99],
+            &format!("{} s", HISTORY_WINDOW.as_secs()),
+            self.colors.quiet,
+            DT_RIGHT,
+        );
         for y in [101, 124, 147, 170] {
             let line = self.rect([22, y, 338, y + 1]);
             fill(
@@ -326,8 +331,12 @@ impl<'a> View<'a> {
             self.dc,
             self.rect([23, 102, 337, 170]),
             &monitor.history,
-            (peak * 1.06).max(1.0),
-            [Some(self.colors.green), Some(self.colors.blue)],
+            draw::ChartStyle {
+                window: HISTORY_WINDOW,
+                scale: (peak * 1.06).max(1.0),
+                colors: [Some(self.colors.green), Some(self.colors.blue)],
+                shade: None,
+            },
         );
     }
 }

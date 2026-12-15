@@ -520,9 +520,10 @@ fn area(bar: HWND) -> Option<Area> {
         let visible = screen.bottom.min(info.monitorInfo.rcMonitor.bottom) - screen_y;
         let dpi = GetDpiForWindow(bar).max(96) as i32;
         let scale = |value| (value * dpi + 48) / 96;
-        let width = scale(CONFIG.with_borrow(|c| i32::from(c.width)));
-        let height = scale(WIDGET_HEIGHT).min(bar_height - scale(4));
-        if height < scale(24) || visible < height {
+        let compact = |value| (value * dpi * 3 + 192) / 384;
+        let width = compact(CONFIG.with_borrow(|c| i32::from(c.width)));
+        let height = compact(WIDGET_HEIGHT).min(bar_height - scale(4));
+        if height < compact(24) || visible < height {
             return None;
         }
         let tray = [

@@ -1,4 +1,4 @@
-use crate::network::{HISTORY_WINDOW, History};
+use crate::network::{History, recent_samples};
 use std::{ptr::null_mut, slice, sync::OnceLock, time::Duration};
 use windows_sys::{
     Win32::{
@@ -210,38 +210,70 @@ pub fn text(dc: HDC, mut area: RECT, value: &str, color: COLORREF, align: u32) {
     }
 }
 
-pub fn chart(dc: HDC, area: RECT, history: &History, scale: f64, colors: [Option<COLORREF>; 2]) {
+pub struct ChartStyle {
+    pub window: Duration,
+    pub scale: f64,
+    pub colors: [Option<COLORREF>; 2],
+    pub shade: Option<u8>,
+}
+
+pub fn chart(dc: HDC, area: RECT, history: &History, style: ChartStyle) {
     let Some(last) = history.back() else {
         return;
     };
     let width = area.right - area.left;
     let height = area.bottom - area.top;
-    for (direction, color) in colors.into_iter().enumerate() {
-        let Some(color) = color else {
-            continue;
-        };
-        let points: Vec<_> = history
-            .iter()
+    if width <= 0 || height <= 0 || style.window.is_zero() {
+        return;
+    }
+    let traces: [Vec<POINT>; 2] = std::array::from_fn(|direction| {
+        if style.colors[direction].is_none() {
+            return Vec::new();
+        }
+        let mut points: Vec<_> = recent_samples(history, style.window)
             .map(|sample| {
-                let age = last
-                    .at
-                    .saturating_duration_since(sample.at)
-                    .min(HISTORY_WINDOW);
+                let age = last.at.saturating_duration_since(sample.at);
                 let rate = if direction == 0 {
                     sample.rates.down
                 } else {
                     sample.rates.up
                 };
                 POINT {
-                    x: area.right - (elapsed_fraction(age) * f64::from(width)).round() as i32,
+                    x: area.right
+                        - (age.as_secs_f64() / style.window.as_secs_f64() * f64::from(width))
+                            .round() as i32,
                     y: area.bottom
-                        - ((rate / scale).clamp(0.0, 1.0) * f64::from(height)).round() as i32,
+                        - ((rate / style.scale).clamp(0.0, 1.0) * f64::from(height)).round() as i32,
                 }
             })
             .collect();
-        if points.len() < 2 {
-            continue;
+        if style.shade.is_some()
+            && let [current] = points.as_slice()
+        {
+            let current = *current;
+            points.insert(
+                0,
+                POINT {
+                    x: (current.x - 1).max(area.left),
+                    y: current.y,
+                },
+            );
         }
+        points
+    });
+    if let Some(opacity) = style.shade
+        && let Some(swatch) = Surface::new(1, 1)
+    {
+        for (points, color) in traces.iter().zip(style.colors) {
+            if let (Some(color), [_, _, ..]) = (color, points.as_slice()) {
+                shade_trace(dc, swatch.dc, area, points, color, opacity);
+            }
+        }
+    }
+    for (points, color) in traces.iter().zip(style.colors) {
+        let (Some(color), [_, _, ..]) = (color, points.as_slice()) else {
+            continue;
+        };
         unsafe {
             let pen = CreatePen(PS_SOLID, 1, color);
             let original = SelectObject(dc, pen);
@@ -252,13 +284,98 @@ pub fn chart(dc: HDC, area: RECT, history: &History, scale: f64, colors: [Option
     }
 }
 
-fn elapsed_fraction(age: Duration) -> f64 {
-    age.as_secs_f64() / HISTORY_WINDOW.as_secs_f64()
+fn shade_trace(dc: HDC, swatch: HDC, area: RECT, trace: &[POINT], color: COLORREF, opacity: u8) {
+    let mut polygon = trace.to_vec();
+    polygon.push(POINT {
+        x: trace[trace.len() - 1].x,
+        y: area.bottom,
+    });
+    polygon.push(POINT {
+        x: trace[0].x,
+        y: area.bottom,
+    });
+    unsafe {
+        let region = CreatePolygonRgn(polygon.as_ptr(), polygon.len() as i32, WINDING);
+        if region.is_null() {
+            return;
+        }
+        let saved = SaveDC(dc);
+        if saved != 0 {
+            if ExtSelectClipRgn(dc, region, RGN_AND) != ERROR {
+                fill(swatch, bounds(0, 0, 1, 1), color);
+                GdiAlphaBlend(
+                    dc,
+                    area.left,
+                    area.top,
+                    area.right - area.left,
+                    area.bottom - area.top,
+                    swatch,
+                    0,
+                    0,
+                    1,
+                    1,
+                    BLENDFUNCTION {
+                        BlendOp: AC_SRC_OVER as u8,
+                        SourceConstantAlpha: opacity,
+                        ..Default::default()
+                    },
+                );
+            }
+            RestoreDC(dc, saved);
+        }
+        DeleteObject(region);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_chart_excludes_stale_samples_and_blends_both_shades() {
+        use crate::network::{Rates, Sample, chart_peak};
+        use std::time::Instant;
+
+        let at = Instant::now();
+        let history: History = [(0, 900.0, 900.0), (16, 60.0, 20.0), (30, 60.0, 20.0)]
+            .into_iter()
+            .map(|(seconds, down, up)| Sample {
+                at: at + Duration::from_secs(seconds),
+                rates: Rates { down, up },
+            })
+            .collect();
+        let window = Duration::from_secs(15);
+        assert_eq!(chart_peak(&history, window), 60.0);
+        let surface = Surface::new(100, 40).unwrap();
+        fill(surface.dc, bounds(0, 0, 100, 40), rgb(0, 0, 0));
+        chart(
+            surface.dc,
+            bounds(0, 0, 100, 40),
+            &history,
+            ChartStyle {
+                window,
+                scale: 100.0,
+                colors: [Some(rgb(0, 255, 0)), Some(rgb(0, 0, 255))],
+                shade: Some(80),
+            },
+        );
+        unsafe { GdiFlush() };
+        let pixels = unsafe { slice::from_raw_parts(surface.pixels, 4000) };
+        let pixel = |x: usize, y: usize| pixels[y * 100 + x] & 0x00ff_ffff;
+        assert_eq!(pixel(1, 36), 0, "stale activity spilled into the chart");
+        assert!(
+            (78..=81).contains(&(pixel(50, 25) >> 8)),
+            "missing green shade"
+        );
+        assert!(
+            pixel(50, 36) & 0x0000_ff00 != 0,
+            "green disappeared where the shades overlap"
+        );
+        assert!(
+            (78..=81).contains(&(pixel(50, 36) & 0xff)),
+            "missing blue shade"
+        );
+    }
 
     #[test]
     fn rounded_card_draws_with_partial_alpha_and_accepts_empty_labels() {
