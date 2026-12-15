@@ -1,5 +1,8 @@
 use crate::{
-    config::{self, CONFIG, Theme, Unit, wide},
+    config::{
+        self, CONFIG, MAX_GRAPH_SECONDS, MAX_WIDGET_PERCENT, MIN_GRAPH_SECONDS, MIN_WIDGET_PERCENT,
+        Theme, Unit, wide,
+    },
     draw,
     network::MONITOR,
     taskbar,
@@ -12,13 +15,16 @@ use windows_sys::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::{
-            COLOR_BTNFACE, DeleteObject, FW_NORMAL, GetMonitorInfoW, HFONT,
-            MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
+            COLOR_BTNFACE, COLOR_BTNTEXT, DFC_BUTTON, DFCS_BUTTONPUSH, DFCS_PUSHED, DT_LEFT,
+            DeleteObject, DrawFocusRect, DrawFrameControl, FW_NORMAL, GetMonitorInfoW, GetSysColor,
+            HFONT, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow, SelectObject,
+            SetBkMode, TRANSPARENT,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Controls::EM_SETLIMITTEXT,
+            Controls::{DRAWITEMSTRUCT, EM_SETLIMITTEXT, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED},
             HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
+            Shell::ShellExecuteW,
             WindowsAndMessaging::*,
         },
     },
@@ -29,6 +35,8 @@ pub const APPLY: u32 = WM_APP + 3;
 const SAVE: usize = 1;
 const CANCEL: usize = 2;
 const RESET: usize = 3;
+const SUPPORT: usize = 4;
+const SUPPORT_LABEL: &str = "Support on GitHub";
 const START: usize = 10;
 const SILENT: usize = 11;
 const SHOW: usize = 12;
@@ -45,10 +53,13 @@ const DOWN_COLOR: usize = 33;
 const UP_COLOR: usize = 34;
 const TEXT_SIZE: usize = 35;
 const WIDTH: usize = 36;
+const WIDGET_SIZE: usize = 37;
 const SAMPLE: usize = 40;
 const UNIT: usize = 41;
 const PING_INTERVAL: usize = 42;
 const PAUSE: usize = 43;
+const WIDGET_GRAPH_SECONDS: usize = 44;
+const FULL_GRAPH_SECONDS: usize = 45;
 
 thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(null_mut()) };
@@ -168,8 +179,25 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     DestroyWindow(hwnd);
                 }
                 RESET => taskbar::reset_position(),
+                SUPPORT => {
+                    let launched = ShellExecuteW(
+                        hwnd,
+                        w!("open"),
+                        w!("https://github.com/ahmadhss9"),
+                        null_mut(),
+                        null_mut(),
+                        SW_SHOWNORMAL,
+                    );
+                    if launched as isize <= 32 {
+                        error(hwnd, "Could not open the GitHub profile.");
+                    }
+                }
                 _ => {}
             },
+            WM_DRAWITEM if wp == SUPPORT => {
+                draw_support_button(&*(lp as *const DRAWITEMSTRUCT));
+                return 1;
+            }
             WM_NCDESTROY => {
                 WINDOW.set(null_mut());
                 CONTROLS.with_borrow_mut(Vec::clear);
@@ -179,6 +207,69 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }
         0
+    }
+}
+
+fn draw_support_button(item: &DRAWITEMSTRUCT) {
+    unsafe {
+        let mut frame = item.rcItem;
+        let pressed = item.itemState & ODS_SELECTED != 0;
+        DrawFrameControl(
+            item.hDC,
+            &mut frame,
+            DFC_BUTTON,
+            DFCS_BUTTONPUSH | if pressed { DFCS_PUSHED } else { 0 },
+        );
+        let height = frame.bottom - frame.top;
+        let size = height * 16 / 27;
+        let shift = i32::from(pressed);
+        let x = frame.left + height / 3 + shift;
+        let y = frame.top + (height - size) / 2 + shift;
+        let icon = support_icon(size);
+        if !icon.is_null() {
+            DrawIconEx(item.hDC, x, y, icon, size, size, 0, null_mut(), DI_NORMAL);
+            DestroyIcon(icon);
+        }
+        let prior = SelectObject(item.hDC, FONT.get());
+        let mode = SetBkMode(item.hDC, TRANSPARENT as i32);
+        draw::text(
+            item.hDC,
+            draw::bounds(
+                x + size + height / 4,
+                frame.top + shift,
+                frame.right - height / 4,
+                frame.bottom + shift,
+            ),
+            SUPPORT_LABEL,
+            GetSysColor(COLOR_BTNTEXT),
+            DT_LEFT,
+        );
+        SetBkMode(item.hDC, mode);
+        SelectObject(item.hDC, prior);
+        if item.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT) == ODS_FOCUS {
+            let focus = draw::bounds(
+                frame.left + 3,
+                frame.top + 3,
+                frame.right - 3,
+                frame.bottom - 3,
+            );
+            DrawFocusRect(item.hDC, &focus);
+        }
+    }
+}
+
+fn support_icon(size: i32) -> HICON {
+    let mut data = include_bytes!("../assets/github-mark.ico")[22..].to_vec();
+    unsafe {
+        CreateIconFromResourceEx(
+            data.as_mut_ptr(),
+            data.len() as u32,
+            1,
+            0x00030000,
+            size,
+            size,
+            LR_DEFAULTCOLOR,
+        )
     }
 }
 
@@ -372,6 +463,21 @@ fn create_controls(hwnd: HWND) {
         form.checkbox(UP, "Show upload", left, 245, c.up);
         form.checkbox(PING, "Enable and show ping", left, 269, c.ping);
         form.field(HOST, "Ping host (IPv4)", left, 300, &c.host);
+        form.heading("GRAPH HISTORY", left, 349);
+        form.field(
+            WIDGET_GRAPH_SECONDS,
+            "Widget graph (s)",
+            left,
+            376,
+            &c.widget_graph_seconds.to_string(),
+        );
+        form.field(
+            FULL_GRAPH_SECONDS,
+            "Full graph (s)",
+            left,
+            406,
+            &c.full_graph_seconds.to_string(),
+        );
 
         form.heading("APPEARANCE", right, 16);
         form.combo(
@@ -412,20 +518,27 @@ fn create_controls(hwnd: HWND) {
             &c.text_size.to_string(),
         );
         form.field(WIDTH, "Base width (px)", right, 220, &c.width.to_string());
+        form.field(
+            WIDGET_SIZE,
+            "Widget size (%)",
+            right,
+            247,
+            &c.widget_percent.to_string(),
+        );
         form.control(
             w!("BUTTON"),
             RESET,
             "Reset position",
             WS_TABSTOP,
-            [right, 251, 125, 25],
+            [right, 274, 125, 25],
         );
 
-        form.heading("MONITORING", right, 302);
+        form.heading("MONITORING", right, 314);
         form.combo(
             SAMPLE,
             "Sample interval",
             right,
-            329,
+            338,
             &["500 ms", "1 second", "2 seconds", "5 seconds"],
             [500, 1000, 2000, 5000]
                 .iter()
@@ -436,7 +549,7 @@ fn create_controls(hwnd: HWND) {
             UNIT,
             "Speed unit",
             right,
-            359,
+            368,
             &["Automatic", "KB/s", "MB/s", "Mbps"],
             c.unit as usize,
         );
@@ -444,10 +557,17 @@ fn create_controls(hwnd: HWND) {
             PING_INTERVAL,
             "Ping interval (s)",
             right,
-            389,
+            398,
             &c.ping_seconds.to_string(),
         );
-        form.checkbox(PAUSE, "Pause monitoring", right, 418, c.paused);
+        form.checkbox(PAUSE, "Pause monitoring", right, 428, c.paused);
+        form.control(
+            w!("BUTTON"),
+            SUPPORT,
+            SUPPORT_LABEL,
+            WS_TABSTOP | BS_OWNERDRAW as u32,
+            [left, 463, 145, 27],
+        );
         form.control(
             w!("BUTTON"),
             SAVE,
@@ -465,7 +585,7 @@ fn create_controls(hwnd: HWND) {
     });
 }
 
-fn save_controls(hwnd: HWND) -> Result<(), String> {
+fn read_controls(hwnd: HWND) -> Result<(config::Config, bool), String> {
     let child = |id| unsafe { GetDlgItem(hwnd, id as i32) };
     let checked = |id| unsafe { SendMessageW(child(id), BM_GETCHECK, 0, 0) == 1 };
     let index = |id| unsafe { SendMessageW(child(id), CB_GETCURSEL, 0, 0) as usize };
@@ -514,10 +634,28 @@ fn save_controls(hwnd: HWND) -> Result<(), String> {
             .unwrap_or_default(),
         opacity: number(OPACITY, 30, 100, "Opacity")? as u8,
         graph: checked(GRAPH),
+        widget_graph_seconds: number(
+            WIDGET_GRAPH_SECONDS,
+            MIN_GRAPH_SECONDS,
+            MAX_GRAPH_SECONDS,
+            "Widget graph duration",
+        )?,
+        full_graph_seconds: number(
+            FULL_GRAPH_SECONDS,
+            MIN_GRAPH_SECONDS,
+            MAX_GRAPH_SECONDS,
+            "Full graph duration",
+        )?,
         down_color: color(DOWN_COLOR, "download color")?,
         up_color: color(UP_COLOR, "upload color")?,
         text_size: number(TEXT_SIZE, 9, 13, "Text size")? as u16,
         width: number(WIDTH, 140, 360, "Widget width")? as u16,
+        widget_percent: number(
+            WIDGET_SIZE,
+            u32::from(MIN_WIDGET_PERCENT),
+            u32::from(MAX_WIDGET_PERCENT),
+            "Widget size",
+        )? as u16,
         sample_ms: [500, 1000, 2000, 5000]
             .get(index(SAMPLE))
             .copied()
@@ -529,7 +667,11 @@ fn save_controls(hwnd: HWND) -> Result<(), String> {
         ping_seconds: number(PING_INTERVAL, 2, 120, "Ping interval")?,
         paused: checked(PAUSE),
     };
-    let startup = checked(START);
+    Ok((next, checked(START)))
+}
+
+fn save_controls(hwnd: HWND) -> Result<(), String> {
+    let (next, startup) = read_controls(hwnd)?;
     if startup != config::startup_enabled() {
         config::set_startup(startup)
             .map_err(|error| format!("Could not change Windows startup. {error}"))?;
@@ -538,4 +680,51 @@ fn save_controls(hwnd: HWND) -> Result<(), String> {
         .map_err(|error| format!("Could not save settings. {error}"))?;
     CONFIG.with_borrow_mut(|config| *config = next);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::TestRoot;
+
+    #[test]
+    fn native_settings_accept_widget_and_graph_preferences() {
+        let _root = TestRoot::new();
+        assert!(register());
+        unsafe {
+            let hwnd = CreateWindowExW(
+                0,
+                w!("NetSpeed.Settings"),
+                w!("Settings test"),
+                WS_OVERLAPPED,
+                0,
+                0,
+                560,
+                505,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null_mut()),
+                null_mut(),
+            );
+            assert!(!hwnd.is_null());
+            for (id, value) in [
+                (WIDGET_SIZE, w!("90")),
+                (WIDGET_GRAPH_SECONDS, w!("12")),
+                (FULL_GRAPH_SECONDS, w!("110")),
+            ] {
+                assert_ne!(SetWindowTextW(GetDlgItem(hwnd, id as i32), value), 0);
+            }
+            let (next, _) = read_controls(hwnd).unwrap();
+            assert_eq!(next.widget_percent, 90);
+            assert_eq!(next.widget_window().as_secs(), 12);
+            assert_eq!(next.full_window().as_secs(), 110);
+            SetWindowTextW(GetDlgItem(hwnd, FULL_GRAPH_SECONDS as i32), w!("121"));
+            assert!(read_controls(hwnd).is_err());
+            assert!(!GetDlgItem(hwnd, SUPPORT as i32).is_null());
+            let icon = support_icon(16);
+            assert!(!icon.is_null());
+            DestroyIcon(icon);
+            DestroyWindow(hwnd);
+        }
+    }
 }

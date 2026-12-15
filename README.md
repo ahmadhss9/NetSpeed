@@ -12,7 +12,9 @@ Windows Settings → Apps can remove NetSpeed, its startup registration, and its
 
 Automatic mode follows one active physical Wi-Fi or Ethernet adapter, preferring the adapter used by the system route. Choose a specific adapter in Settings or from the tray menu. Windows interface octet counters include local traffic. NetSpeed discards the first delta after changing interfaces, reconnecting, or resuming monitoring so it cannot add counters from the wrong time window. Ping uses the Windows route to an IPv4 address or an IPv4-capable DNS hostname. Its results are independent of the selected traffic counter.
 
-Click the widget to see a 60-second activity graph and side-by-side download and upload statistics. Each launch starts a new session. NetSpeed checkpoints it every 30 seconds and saves it on normal exit. **Previous session** shows the recovered or archived checkpoint. **Reset session** opens a confirmation in the flyout. **Reset now** archives the current session and clears totals, peaks, and latency statistics. **Keep session** dismisses the confirmation.
+Click the widget to see the full activity graph and side-by-side download and upload statistics. In NetSpeed Settings, you can set the widget size from 50% to 150% and set each graph to show 5–120 seconds. The defaults are 15 seconds on the taskbar and 60 seconds in the flyout. Click the full graph to toggle the creator credit.
+
+Each launch starts a new session. NetSpeed checkpoints it every 30 seconds and saves it on normal exit. **Previous session** shows the recovered or archived checkpoint. **Reset session** opens a confirmation in the flyout. **Reset now** archives the current session and clears totals, peaks, and latency statistics. **Keep session** dismisses the confirmation.
 
 Data lives in `%LOCALAPPDATA%\NetSpeed`. Settings, widget placement, and the two session records use JSON.
 

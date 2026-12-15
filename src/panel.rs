@@ -7,7 +7,7 @@ use crate::{
 use std::{cell::Cell, ptr::null_mut};
 use windows_sys::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
             Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute},
             Gdi::*,
@@ -30,6 +30,7 @@ const REANCHOR: u32 = WM_APP + 6;
 thread_local! {
     static PANEL: Cell<HWND> = const { Cell::new(null_mut()) };
     static HISTORY: Cell<bool> = const { Cell::new(false) };
+    static SHOW_CREDIT: Cell<bool> = const { Cell::new(false) };
     static CONFIRMING: Cell<bool> = const { Cell::new(false) };
     static FOLLOW_WIDGET: Cell<bool> = const { Cell::new(false) };
     static NATIVE_CORNERS: Cell<bool> = const { Cell::new(false) };
@@ -148,6 +149,7 @@ fn finish_reset() {
 
 fn show_history(previous: bool) {
     HISTORY.set(previous);
+    SHOW_CREDIT.set(false);
     update_buttons();
 }
 
@@ -286,6 +288,19 @@ fn resize_controls(panel: HWND, width: i32, height: i32, dpi: u32) {
     }
 }
 
+fn chart_at(hwnd: HWND, x: i32, y: i32) -> Option<RECT> {
+    if HISTORY.get() || CONFIRMING.get() {
+        return None;
+    }
+    let mut client = RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut client) } == 0 {
+        return None;
+    }
+    let graph = panel_view::chart_bounds(client);
+    ((graph.left..graph.right).contains(&x) && (graph.top..graph.bottom).contains(&y))
+        .then_some(graph)
+}
+
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
@@ -316,7 +331,26 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     );
                 }
             }
-            WM_PAINT => panel_view::paint(hwnd, HISTORY.get(), CONFIRMING.get()),
+            WM_PAINT => panel_view::paint(hwnd, HISTORY.get(), CONFIRMING.get(), SHOW_CREDIT.get()),
+            WM_LBUTTONUP => {
+                if let Some(graph) =
+                    chart_at(hwnd, i32::from(lp as i16), i32::from((lp >> 16) as i16))
+                {
+                    SHOW_CREDIT.set(!SHOW_CREDIT.get());
+                    InvalidateRect(hwnd, &graph, 0);
+                }
+            }
+            WM_SETCURSOR if wp == hwnd as WPARAM && (lp as u16) == HTCLIENT as u16 => {
+                let mut point = POINT::default();
+                if GetCursorPos(&mut point) != 0
+                    && ScreenToClient(hwnd, &mut point) != 0
+                    && chart_at(hwnd, point.x, point.y).is_some()
+                {
+                    SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                    return 1;
+                }
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
             WM_DPICHANGED => {
                 let suggested = &*(lp as *const RECT);
                 let width = suggested.right - suggested.left;
@@ -424,6 +458,19 @@ mod tests {
             session.save();
         });
         let select = |id| unsafe { SendMessageW(GetDlgItem(hwnd, id as i32), BM_CLICK, 0, 0) };
+
+        let mut client = RECT::default();
+        unsafe { GetClientRect(hwnd, &mut client) };
+        let graph = panel_view::chart_bounds(client);
+        let x = (graph.left + graph.right) / 2;
+        let y = (graph.top + graph.bottom) / 2;
+        let click_graph =
+            || unsafe { SendMessageW(hwnd, WM_LBUTTONUP, 0, ((y << 16) | x) as LPARAM) };
+        assert!(!SHOW_CREDIT.get());
+        click_graph();
+        assert!(SHOW_CREDIT.get());
+        click_graph();
+        assert!(!SHOW_CREDIT.get());
 
         select(RESET);
         assert!(CONFIRMING.get());

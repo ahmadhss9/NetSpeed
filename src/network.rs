@@ -13,7 +13,7 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{PostMessageW, WM_APP},
 };
 
-pub const HISTORY_WINDOW: Duration = Duration::from_secs(60);
+const HISTORY_WINDOW: Duration = Duration::from_secs(crate::config::MAX_GRAPH_SECONDS as u64);
 pub const PING_READY: u32 = WM_APP + 1;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -99,7 +99,7 @@ impl Monitor {
             link: None,
             connected: false,
             rates: Rates::default(),
-            history: VecDeque::with_capacity(121),
+            history: VecDeque::new(),
             latency: None,
             ping_host: "1.1.1.1".into(),
             ping_enabled: true,

@@ -4,17 +4,12 @@ use crate::{
     network::{MONITOR, chart_peak},
     taskbar,
 };
-use std::{
-    ptr::{null, null_mut},
-    time::Duration,
-};
+use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, SIZE},
     Graphics::Gdi::*,
     UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow},
 };
-
-const GRAPH_WINDOW: Duration = Duration::from_secs(15);
 
 pub fn render(hwnd: HWND) {
     let Some(rect) = taskbar::rect(hwnd) else {
@@ -51,13 +46,14 @@ pub fn render(hwnd: HWND) {
         };
         MONITOR.with_borrow(|monitor| {
             if config.graph {
+                let window = config.widget_window();
                 draw::chart(
                     surface.dc,
                     bounds(1, y(17), width - 2, height - y(2)),
                     &monitor.history,
                     draw::ChartStyle {
-                        window: GRAPH_WINDOW,
-                        scale: (chart_peak(&monitor.history, GRAPH_WINDOW) * 1.06).max(1.0),
+                        window,
+                        scale: (chart_peak(&monitor.history, window) * 1.06).max(1.0),
                         colors: [
                             config.down.then(|| draw::mix(background, colors[0], 164)),
                             config.up.then(|| draw::mix(background, colors[1], 164)),

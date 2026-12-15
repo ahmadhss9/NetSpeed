@@ -1,7 +1,7 @@
 use crate::{
     config::{CONFIG, Config, color},
     draw::{self, Surface, bounds, fill, mix, rgb, text},
-    network::{HISTORY_WINDOW, MONITOR, Monitor, chart_peak},
+    network::{MONITOR, Monitor, chart_peak},
     session::{self, Record, SESSION, Session},
 };
 use windows_sys::Win32::{
@@ -15,6 +15,20 @@ use windows_sys::Win32::{
 
 pub const WIDTH: i32 = 360;
 pub const HEIGHT: i32 = 420;
+const GRAPH_BOUNDS: [i32; 4] = [16, 75, 344, 176];
+
+pub fn chart_bounds(area: RECT) -> RECT {
+    scaled_rect(area, GRAPH_BOUNDS)
+}
+
+fn scaled_rect(area: RECT, [left, top, right, bottom]: [i32; 4]) -> RECT {
+    bounds(
+        area.right * left / WIDTH,
+        area.bottom * top / HEIGHT,
+        area.right * right / WIDTH,
+        area.bottom * bottom / HEIGHT,
+    )
+}
 
 struct Palette {
     background: COLORREF,
@@ -57,7 +71,7 @@ impl Palette {
     }
 }
 
-pub fn paint(hwnd: HWND, archived: bool, confirming: bool) {
+pub fn paint(hwnd: HWND, archived: bool, confirming: bool, show_credit: bool) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let dc = BeginPaint(hwnd, &mut ps);
@@ -69,8 +83,14 @@ pub fn paint(hwnd: HWND, archived: bool, confirming: bool) {
             CONFIG.with_borrow(|config| {
                 MONITOR.with_borrow(|monitor| {
                     SESSION.with_borrow(|session| {
-                        View::new(surface.dc, area, &Palette::new(config))
-                            .render(config, monitor, session, archived, confirming);
+                        View::new(surface.dc, area, &Palette::new(config)).render(
+                            config,
+                            monitor,
+                            session,
+                            archived,
+                            confirming,
+                            show_credit,
+                        );
                     })
                 });
             });
@@ -108,13 +128,8 @@ impl<'a> View<'a> {
         }
     }
 
-    fn rect(&self, [left, top, right, bottom]: [i32; 4]) -> RECT {
-        bounds(
-            self.area.right * left / WIDTH,
-            self.area.bottom * top / HEIGHT,
-            self.area.right * right / WIDTH,
-            self.area.bottom * bottom / HEIGHT,
-        )
+    fn rect(&self, area: [i32; 4]) -> RECT {
+        scaled_rect(self.area, area)
     }
 
     fn label(&self, area: [i32; 4], value: &str, color: COLORREF, align: u32) {
@@ -132,6 +147,7 @@ impl<'a> View<'a> {
         session: &Session,
         archived: bool,
         confirming: bool,
+        show_credit: bool,
     ) {
         let archive = session.previous.as_ref().filter(|_| archived);
         let record = archive.unwrap_or(&session.record);
@@ -184,7 +200,7 @@ impl<'a> View<'a> {
         };
         self.label([16, 42, 344, 62], &adapter, colors.quiet, DT_LEFT);
 
-        self.chart(config, monitor, record, archived);
+        self.chart(config, monitor, record, archived, show_credit);
         let current = |speed| {
             if archived || !monitor.connected || monitor.paused {
                 "—".into()
@@ -284,8 +300,15 @@ impl<'a> View<'a> {
         );
     }
 
-    fn chart(&self, config: &Config, monitor: &Monitor, record: &Record, archived: bool) {
-        let area = self.rect([16, 75, 344, 176]);
+    fn chart(
+        &self,
+        config: &Config,
+        monitor: &Monitor,
+        record: &Record,
+        archived: bool,
+        show_credit: bool,
+    ) {
+        let area = chart_bounds(self.area);
         let radius = (self.area.bottom * 13 / HEIGHT).max(4);
         rounded_fill(self.dc, area, radius, self.colors.chart, self.colors.chart);
         if archived {
@@ -306,7 +329,18 @@ impl<'a> View<'a> {
             self.label([24, 115, 336, 143], &span, self.colors.primary, DT_LEFT);
             return;
         }
-        let peak = chart_peak(&monitor.history, HISTORY_WINDOW);
+        if show_credit {
+            text(
+                self.dc,
+                area,
+                "Made by Ahmad Hassan",
+                self.colors.primary,
+                DT_CENTER,
+            );
+            return;
+        }
+        let window = config.full_window();
+        let peak = chart_peak(&monitor.history, window);
         self.label(
             [24, 80, 270, 99],
             &format!("Peak {}", config.present_speed(peak)),
@@ -315,7 +349,7 @@ impl<'a> View<'a> {
         );
         self.label(
             [280, 80, 336, 99],
-            &format!("{} s", HISTORY_WINDOW.as_secs()),
+            &format!("{} s", window.as_secs()),
             self.colors.quiet,
             DT_RIGHT,
         );
@@ -332,7 +366,7 @@ impl<'a> View<'a> {
             self.rect([23, 102, 337, 170]),
             &monitor.history,
             draw::ChartStyle {
-                window: HISTORY_WINDOW,
+                window,
                 scale: (peak * 1.06).max(1.0),
                 colors: [Some(self.colors.green), Some(self.colors.blue)],
                 shade: None,
